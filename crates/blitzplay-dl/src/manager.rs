@@ -1,0 +1,216 @@
+use crate::parser::{parse_metadata_json, parse_progress_line, PROGRESS_TEMPLATE_ARG};
+use crate::provision::{resolve_ffmpeg_binary, resolve_ytdlp_binary};
+use crate::types::{
+    DownloadProgress, DownloadRequest, DownloaderError, DownloaderResult, RemoteMediaMetadata,
+};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{mpsc, watch};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn configure_command(binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Thin, async `yt-dlp` process manager with cancellation and real-time progress events.
+#[derive(Clone, Debug)]
+pub struct DownloadManager {
+    ytdlp_path: PathBuf,
+    ffmpeg_path: Option<PathBuf>,
+}
+
+impl DownloadManager {
+    /// Auto-discovers `yt-dlp` and optional `ffmpeg` from env, managed cache, or `PATH`.
+    pub fn discover() -> DownloaderResult<Self> {
+        let ytdlp_path = resolve_ytdlp_binary()?;
+        let ffmpeg_path = resolve_ffmpeg_binary(Some(&ytdlp_path));
+        Ok(Self {
+            ytdlp_path,
+            ffmpeg_path,
+        })
+    }
+
+    pub fn with_binaries(ytdlp_path: PathBuf, ffmpeg_path: Option<PathBuf>) -> Self {
+        Self {
+            ytdlp_path,
+            ffmpeg_path,
+        }
+    }
+
+    pub fn ytdlp_path(&self) -> &Path {
+        &self.ytdlp_path
+    }
+
+    pub fn has_ffmpeg(&self) -> bool {
+        self.ffmpeg_path.is_some()
+    }
+
+    /// Fetches full video or flat playlist metadata via `yt-dlp --dump-single-json`.
+    pub async fn fetch_metadata(
+        &self,
+        url: &str,
+        flat_playlist: bool,
+    ) -> DownloaderResult<RemoteMediaMetadata> {
+        let mut cmd = configure_command(&self.ytdlp_path);
+        cmd.arg("--dump-single-json").arg("--no-warnings");
+        if flat_playlist {
+            cmd.arg("--flat-playlist");
+        } else {
+            cmd.arg("--no-playlist");
+        }
+        cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let output = cmd.output().await?;
+        if !output.status.success() {
+            return Err(DownloaderError::ProcessFailed {
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_metadata_json(&stdout)
+    }
+
+    /// Runs a download with live [`DownloadProgress`] updates and cooperative cancellation.
+    ///
+    /// Returns the exact final path reported by `yt-dlp --print after_move:filepath`.
+    pub async fn download(
+        &self,
+        request: &DownloadRequest,
+        progress_tx: mpsc::Sender<DownloadProgress>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> DownloaderResult<PathBuf> {
+        if (request.quality.requires_ffmpeg() || request.embed_subtitles || request.embed_thumbnail)
+            && !self.has_ffmpeg()
+        {
+            return Err(DownloaderError::FfmpegRequired {
+                operation: "muxing, audio extraction, or embedding",
+            });
+        }
+
+        tokio::fs::create_dir_all(&request.output_dir).await?;
+
+        let mut cmd = configure_command(&self.ytdlp_path);
+        cmd.arg("--newline")
+            .arg("--no-colors")
+            .arg("--no-simulate")
+            .arg("--progress-template")
+            .arg(PROGRESS_TEMPLATE_ARG)
+            .arg("--print")
+            .arg("after_move:filepath")
+            .arg("-P")
+            .arg(&request.output_dir);
+
+        if let Some(ref ffmpeg) = self.ffmpeg_path {
+            if let Some(dir) = ffmpeg.parent() {
+                cmd.arg("--ffmpeg-location").arg(dir);
+            }
+        }
+
+        for arg in request.quality.yt_dlp_args() {
+            cmd.arg(arg);
+        }
+
+        if request.embed_subtitles {
+            cmd.arg("--embed-subs");
+            if let Some(ref langs) = request.subtitle_langs {
+                cmd.arg("--sub-langs").arg(langs);
+            }
+        }
+        if request.embed_thumbnail {
+            cmd.arg("--embed-thumbnail");
+        }
+
+        cmd.arg(&request.url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| DownloaderError::Parse("missing child stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| DownloaderError::Parse("missing child stderr".into()))?;
+
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            let mut buf = String::new();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(&line);
+            }
+            buf
+        });
+
+        let mut lines = BufReader::new(stdout).lines();
+        let mut final_path: Option<PathBuf> = None;
+
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed(), if !*cancel_rx.borrow() => {
+                    if *cancel_rx.borrow() {
+                        let _ = child.kill().await;
+                        return Err(DownloaderError::Cancelled);
+                    }
+                }
+                line_res = lines.next_line() => {
+                    match line_res? {
+                        Some(line) => {
+                            if let Some(progress) = parse_progress_line(&line) {
+                                let _ = progress_tx.send(progress).await;
+                            } else {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() && !trimmed.starts_with('[') {
+                                    final_path = Some(PathBuf::from(trimmed));
+                                }
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        let status = child.wait().await?;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+        if !status.success() {
+            return Err(DownloaderError::ProcessFailed {
+                code: status.code(),
+                stderr: stderr_text,
+            });
+        }
+
+        final_path.ok_or_else(|| {
+            DownloaderError::Parse("yt-dlp succeeded but did not print final filepath".into())
+        })
+    }
+
+    /// Runs `yt-dlp -U` to self-update a standalone managed binary.
+    pub async fn self_update(&self) -> DownloaderResult<String> {
+        let mut cmd = configure_command(&self.ytdlp_path);
+        cmd.arg("-U").stdout(Stdio::piped()).stderr(Stdio::piped());
+        let output = cmd.output().await?;
+        if !output.status.success() {
+            return Err(DownloaderError::ProcessFailed {
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+}

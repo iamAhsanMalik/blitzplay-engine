@@ -1,0 +1,22 @@
+[package]
+name = "dioxus-blitzplay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless compound-style Dioxus 0.8 media player API powered by blitzplay-core, blitzplay-mpv, and blitzplay-dl"
+
+[features]
+default = []
+mpv-native = ["blitzplay-mpv/mpv-native"]
+
+[dependencies]
+blitzplay-core.workspace = true
+blitzplay-dl.workspace = true
+blitzplay-mpv.workspace = true
+dioxus.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+dioxus-ssr = "=0.8.0-alpha.4"

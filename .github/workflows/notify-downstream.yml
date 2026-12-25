@@ -1,0 +1,34 @@
+name: Notify Downstream (BlitzPlay)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger repository_dispatch on iamAhsanMalik/BlitzPlay
+        env:
+          DOWNSTREAM_SYNC_TOKEN: ${{ secrets.DOWNSTREAM_SYNC_TOKEN }}
+        run: |
+          if [ -z "$DOWNSTREAM_SYNC_TOKEN" ]; then
+            echo "::notice::DOWNSTREAM_SYNC_TOKEN secret is not configured; skipping downstream notification."
+            exit 0
+          fi
+          curl -sfL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DOWNSTREAM_SYNC_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/iamAhsanMalik/BlitzPlay/dispatches" \
+            -d "$(jq -n \
+              --arg ref "$GITHUB_REF_NAME" \
+              --arg sha "$GITHUB_SHA" \
+              --arg ref_type "$GITHUB_REF_TYPE" \
+              '{event_type: "blitzplay-engine-updated", client_payload: {ref: $ref, ref_type: $ref_type, sha: $sha, source_repo: "iamAhsanMalik/blitzplay-engine"}}')"

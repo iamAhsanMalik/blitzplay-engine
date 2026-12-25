@@ -1,0 +1,60 @@
+name: Upstream Sync
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check latest upstream versions
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DIOXUS_TAG=$(gh api repos/DioxusLabs/dioxus/releases/latest --jq .tag_name)
+          YTDLP_TAG=$(gh api repos/yt-dlp/yt-dlp/releases/latest --jq .tag_name)
+          LIBMPV2_VER=$(curl -sSfL -A "blitzplay-engine-ci" https://crates.io/api/v1/crates/libmpv2 | jq -r '.crate.max_stable_version')
+          {
+            echo "dioxus=$DIOXUS_TAG"
+            echo "ytdlp=$YTDLP_TAG"
+            echo "libmpv2=$LIBMPV2_VER"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream: dioxus=$DIOXUS_TAG libmpv2=$LIBMPV2_VER yt-dlp=$YTDLP_TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install libmpv-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy
+
+      - name: Update Cargo.lock and verify workspace
+        run: |
+          cargo update
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p blitzplay-mpv --features mpv-native --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Create Pull Request
+        uses: peter-evans/create-pull-request@v8
+        with:
+          branch: chore/upstream-sync
+          delete-branch: true
+          commit-message: "chore(deps): automated upstream sync"
+          title: "chore(deps): weekly upstream sync (dioxus ${{ steps.upstream.outputs.dioxus }}, libmpv2 ${{ steps.upstream.outputs.libmpv2 }}, yt-dlp ${{ steps.upstream.outputs.ytdlp }})"
+          body: |
+            Automated weekly upstream dependency sync and verification.
+            - `DioxusLabs/dioxus`: `${{ steps.upstream.outputs.dioxus }}`
+            - `libmpv2` (crates.io): `${{ steps.upstream.outputs.libmpv2 }}`
+            - `yt-dlp/yt-dlp`: `${{ steps.upstream.outputs.ytdlp }}`
+
+            Verified with `cargo clippy --workspace --all-targets -- -D warnings`, `mpv-native`, and `cargo test --workspace`.

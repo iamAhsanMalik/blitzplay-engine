@@ -26,8 +26,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (default features)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (auto-provision + blitz-surface)
+        run: cargo clippy -p dioxus-blitzplay --features auto-provision,blitz-surface --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --workspace
+      - name: Test dioxus-blitzplay (auto-provision + blitz-surface)
+        run: cargo test -p dioxus-blitzplay --features auto-provision,blitz-surface
 
   mpv-native-check:
     name: libmpv2 Native Backend Check

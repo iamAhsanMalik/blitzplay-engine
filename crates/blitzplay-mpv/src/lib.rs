@@ -1,29 +1,47 @@
+#[cfg(feature = "blitz-surface")]
+pub mod blitz_widget;
 pub mod config;
 pub mod lavfi;
 #[cfg(feature = "mpv-native")]
 pub mod mpv_backend;
 pub mod surface;
+#[cfg(feature = "mpv-native")]
+pub mod sw_render;
 
+#[cfg(feature = "blitz-surface")]
+pub use blitz_widget::BlitzVideoWidget;
 pub use config::{HwDecMode, MpvConfig};
 pub use lavfi::{build_audio_filter_chain, parse_chapter_list_json, parse_track_list_json};
 #[cfg(feature = "mpv-native")]
 pub use mpv_backend::MpvBackend;
 pub use surface::SharedFrameBuffer;
+#[cfg(feature = "mpv-native")]
+pub use sw_render::MpvSwRenderer;
 
 use blitzplay_core::{EngineResult, MockBackend, PlaybackBackend};
 
-/// Constructs the best available backend: [`MpvBackend`] when built with `mpv-native`,
-/// or [`MockBackend`] on Web/WASM and headless CI environments without `libmpv`.
-pub fn create_default_backend(config: MpvConfig) -> EngineResult<Box<dyn PlaybackBackend>> {
+/// Constructs the best available backend and its paired [`SharedFrameBuffer`]:
+/// [`MpvBackend`] when built with `mpv-native`, or [`MockBackend`] on Web/WASM and
+/// headless CI environments without `libmpv`.
+pub fn create_default_backend_with_surface(
+    config: MpvConfig,
+) -> EngineResult<(Box<dyn PlaybackBackend>, SharedFrameBuffer)> {
     #[cfg(feature = "mpv-native")]
     {
-        Ok(Box::new(MpvBackend::new(config)?))
+        let backend = MpvBackend::new(config)?;
+        let surface = backend.frame_buffer();
+        Ok((Box::new(backend), surface))
     }
     #[cfg(not(feature = "mpv-native"))]
     {
         let _ = config;
-        Ok(Box::new(MockBackend::new()))
+        Ok((Box::new(MockBackend::new()), SharedFrameBuffer::new()))
     }
+}
+
+/// Constructs the best available backend without returning the surface handle.
+pub fn create_default_backend(config: MpvConfig) -> EngineResult<Box<dyn PlaybackBackend>> {
+    create_default_backend_with_surface(config).map(|(b, _)| b)
 }
 
 #[cfg(test)]
@@ -80,14 +98,23 @@ mod tests {
     fn shared_frame_buffer_skips_stale_generations() {
         let buf = SharedFrameBuffer::new();
         assert!(buf.latest().is_none());
+        assert!(!buf.has_newer(0));
+
+        let g1 = buf.publish_rgba(2, 2, vec![255; 16], 42);
+        assert_eq!(g1, 1);
+        assert!(buf.has_newer(0));
+        assert!(!buf.has_newer(1));
+        assert!(buf.take_if_newer(0).is_some());
+        assert!(buf.take_if_newer(1).is_none());
+
         buf.publish(VideoFrame {
             width: 2,
             height: 2,
             rgba: vec![0; 16],
-            pts_ms: 42,
-            generation: 1,
+            pts_ms: 84,
+            generation: 2,
         });
-        assert!(buf.take_if_newer(0).is_some());
-        assert!(buf.take_if_newer(1).is_none());
+        assert_eq!(buf.latest_generation(), 2);
+        assert!(buf.take_if_newer(1).is_some());
     }
 }

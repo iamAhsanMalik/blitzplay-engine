@@ -3,6 +3,7 @@
 use crate::config::MpvConfig;
 use crate::lavfi::{build_audio_filter_chain, parse_chapter_list_json, parse_track_list_json};
 use crate::surface::SharedFrameBuffer;
+use crate::sw_render::MpvSwRenderer;
 use blitzplay_core::{
     AbLoop, AspectMode, EngineError, EngineResult, EqConfig, MediaSource, PlaybackBackend,
     PlaybackState, PlaybackStatus, PlayerEvent, SpatializerConfig, VideoEffectsConfig, VideoFrame,
@@ -12,6 +13,7 @@ use libmpv2::{
     Format, Mpv,
 };
 use std::path::Path;
+use std::sync::Arc;
 
 const PROP_TIME_POS: u64 = 1;
 const PROP_DURATION: u64 = 2;
@@ -26,7 +28,7 @@ fn map_mpv_err(err: libmpv2::Error) -> EngineError {
 
 /// Production `libmpv2` (v7.0.1+) playback backend implementing [`PlaybackBackend`].
 pub struct MpvBackend {
-    mpv: Mpv,
+    mpv: Arc<Mpv>,
     state: PlaybackState,
     frame_buffer: SharedFrameBuffer,
 }
@@ -64,14 +66,24 @@ impl MpvBackend {
             .map_err(map_mpv_err)?;
 
         Ok(Self {
-            mpv,
+            mpv: Arc::new(mpv),
             state: PlaybackState::default(),
             frame_buffer: SharedFrameBuffer::new(),
         })
     }
 
+    /// Returns a cloneable handle to the shared RGBA8 frame mailbox.
     pub fn frame_buffer(&self) -> SharedFrameBuffer {
         self.frame_buffer.clone()
+    }
+
+    /// Creates a software [`MpvSwRenderer`] wired directly to this backend's [`SharedFrameBuffer`].
+    pub fn create_sw_renderer(&self, advanced_control: bool) -> EngineResult<MpvSwRenderer> {
+        MpvSwRenderer::new(
+            Arc::clone(&self.mpv),
+            self.frame_buffer.clone(),
+            advanced_control,
+        )
     }
 
     fn apply_audio_filters(&self) -> EngineResult<()> {

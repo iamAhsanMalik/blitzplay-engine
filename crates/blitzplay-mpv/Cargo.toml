@@ -9,10 +9,17 @@ description = "libmpv2 playback backend and Blitz GPU frame bridge for blitzplay
 
 [features]
 default = []
-mpv-native = ["dep:libmpv2"]
+mpv-native = ["dep:libmpv2", "dep:libmpv2-sys"]
+blitz-surface = ["dep:anyrender", "dep:blitz-dom", "dep:peniko", "dep:wgpu", "dep:wgpu_context"]
 
 [dependencies]
+anyrender = { workspace = true, optional = true }
+blitz-dom = { workspace = true, optional = true }
 blitzplay-core.workspace = true
 libmpv2 = { workspace = true, optional = true }
+libmpv2-sys = { workspace = true, optional = true }
+peniko = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+wgpu = { workspace = true, optional = true }
+wgpu_context = { workspace = true, optional = true }

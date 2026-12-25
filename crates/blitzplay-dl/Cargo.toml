@@ -7,8 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Thin async yt-dlp download manager and binary provisioner for blitzplay-engine"
 
+[features]
+default = []
+auto-provision = ["dep:reqwest"]
+
 [dependencies]
 dirs.workspace = true
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

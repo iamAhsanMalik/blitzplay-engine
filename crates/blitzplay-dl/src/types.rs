@@ -22,6 +22,12 @@ pub enum DownloaderError {
     #[error("checksum mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
 
+    #[error("HTTP request failed: {0}")]
+    Http(String),
+
+    #[error("asset {0} not found in SHA2-256SUMS manifest")]
+    ManifestMissingAsset(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -42,6 +48,32 @@ pub enum DownloadQuality {
 }
 
 impl DownloadQuality {
+    pub fn as_key(&self) -> String {
+        match self {
+            Self::Best => "best".into(),
+            Self::P2160 => "2160p".into(),
+            Self::P1080 => "1080p".into(),
+            Self::P720 => "720p".into(),
+            Self::AudioMp3 => "audio-mp3".into(),
+            Self::AudioOpus => "audio-opus".into(),
+            Self::Custom(s) => format!("custom:{s}"),
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "2160p" => Self::P2160,
+            "1080p" => Self::P1080,
+            "720p" => Self::P720,
+            "audio-mp3" => Self::AudioMp3,
+            "audio-opus" => Self::AudioOpus,
+            other if other.starts_with("custom:") => {
+                Self::Custom(other.trim_start_matches("custom:").to_string())
+            }
+            _ => Self::Best,
+        }
+    }
+
     pub fn requires_ffmpeg(&self) -> bool {
         !matches!(self, Self::Custom(_))
     }

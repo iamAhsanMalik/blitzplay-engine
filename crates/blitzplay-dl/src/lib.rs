@@ -8,9 +8,11 @@ pub use parser::{
     parse_metadata_json, parse_progress_line, parse_sha256_manifest, verify_sha256,
     PROGRESS_JSON_PREFIX, PROGRESS_TEMPLATE_ARG,
 };
+#[cfg(feature = "auto-provision")]
+pub use provision::{ensure_ytdlp_binary, ensure_ytdlp_binary_from};
 pub use provision::{
     latest_release_download_url, managed_binary_path, platform_asset_name, resolve_ffmpeg_binary,
-    resolve_ytdlp_binary, LATEST_SHA256SUMS_URL, YTDLP_BIN_ENV,
+    resolve_ytdlp_binary, write_verified_binary_atomically, LATEST_SHA256SUMS_URL, YTDLP_BIN_ENV,
 };
 pub use types::{
     DownloadProgress, DownloadQuality, DownloadRequest, DownloadStatus, DownloadTask,
@@ -20,6 +22,7 @@ pub use types::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn parses_json_progress_lines_cleanly() {
@@ -58,17 +61,53 @@ mod tests {
     #[test]
     fn parses_and_verifies_sha256_manifest() {
         let payload = b"blitzplay-yt-dlp-test";
-        let digest = "86e0689d01427cc90802c009c871950e69a5c7995f861d39f9a7f3451d862749";
+        let digest: String = Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let manifest = format!(
             "0000000000000000000000000000000000000000000000000000000000000000  other.bin\n{digest}  yt-dlp_linux\n"
         );
         let found = parse_sha256_manifest(&manifest, "yt-dlp_linux").unwrap();
         assert_eq!(found, digest);
-        // Verify mismatch detection works deterministically
+        assert!(verify_sha256(payload, &digest).is_ok());
         assert!(verify_sha256(
             payload,
             "0000000000000000000000000000000000000000000000000000000000000000"
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn atomic_binary_installer_verifies_hash_and_sets_executable() {
+        let payload = b"#!/bin/sh\necho blitzplay\n";
+        let digest: String = Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let dir = std::env::temp_dir().join(format!("blitzplay-dl-test-{}", std::process::id()));
+        let target = dir.join("yt-dlp-test");
+
+        // Mismatched hash must fail without leaving target behind
+        let bad = write_verified_binary_atomically(&target, payload, &"0".repeat(64)).await;
+        assert!(matches!(bad, Err(DownloaderError::ChecksumMismatch { .. })));
+        assert!(!target.exists());
+
+        // Matching hash installs atomically with executable permission on Unix
+        let installed = write_verified_binary_atomically(&target, payload, &digest)
+            .await
+            .expect("verified write should succeed");
+        assert_eq!(installed, target);
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

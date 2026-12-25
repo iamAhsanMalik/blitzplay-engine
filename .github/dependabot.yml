@@ -5,6 +5,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # wgpu must stay aligned with blitz-dom / wgpu_context (currently wgpu 30)
+      - dependency-name: "wgpu"
+        update-types: ["version-update:semver-major"]
     groups:
       rust-deps:
         patterns:

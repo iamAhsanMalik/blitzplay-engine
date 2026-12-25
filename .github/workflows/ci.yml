@@ -17,10 +17,11 @@ jobs:
     name: Format, Clippy & Unit Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Format check
         run: cargo fmt --all -- --check
@@ -28,6 +29,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (auto-provision + blitz-surface)
         run: cargo clippy -p dioxus-blitzplay --features auto-provision,blitz-surface --all-targets -- -D warnings
+      - name: Check WASM target (dioxus-blitzplay)
+        run: cargo check -p dioxus-blitzplay --target wasm32-unknown-unknown
       - name: Test workspace
         run: cargo test --workspace
       - name: Test dioxus-blitzplay (auto-provision + blitz-surface)
@@ -37,7 +40,7 @@ jobs:
     name: libmpv2 Native Backend Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install libmpv-dev
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv-dev pkg-config
       - uses: dtolnay/rust-toolchain@1.98.1
@@ -48,3 +51,5 @@ jobs:
           shared-key: mpv-native
       - name: Clippy (mpv-native)
         run: cargo clippy -p blitzplay-mpv --features mpv-native --all-targets -- -D warnings
+      - name: Test (mpv-native)
+        run: cargo test -p blitzplay-mpv --features mpv-native

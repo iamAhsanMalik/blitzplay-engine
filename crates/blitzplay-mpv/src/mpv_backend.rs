@@ -13,7 +13,10 @@ use libmpv2::{
     Format, Mpv,
 };
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 const PROP_TIME_POS: u64 = 1;
 const PROP_DURATION: u64 = 2;
@@ -22,12 +25,42 @@ const PROP_MEDIA_TITLE: u64 = 4;
 const PROP_TRACK_LIST: u64 = 5;
 const PROP_CHAPTER_LIST: u64 = 6;
 
+const DEFAULT_SW_WIDTH: u32 = 1280;
+const DEFAULT_SW_HEIGHT: u32 = 720;
+const MAX_SW_WIDTH: u32 = 3840;
+const MAX_SW_HEIGHT: u32 = 2160;
+
 fn map_mpv_err(err: libmpv2::Error) -> EngineError {
     EngineError::Backend(format!("libmpv2 error: {err:?}"))
 }
 
+fn query_render_dimensions(mpv: &Mpv) -> (u32, u32) {
+    let w = mpv
+        .get_property::<i64>("video-params/w")
+        .or_else(|_| mpv.get_property::<i64>("dwidth"))
+        .ok()
+        .filter(|&v| v > 0)
+        .map(|v| (v as u32).clamp(1, MAX_SW_WIDTH))
+        .unwrap_or(DEFAULT_SW_WIDTH);
+    let h = mpv
+        .get_property::<i64>("video-params/h")
+        .or_else(|_| mpv.get_property::<i64>("dheight"))
+        .ok()
+        .filter(|&v| v > 0)
+        .map(|v| (v as u32).clamp(1, MAX_SW_HEIGHT))
+        .unwrap_or(DEFAULT_SW_HEIGHT);
+    (w, h)
+}
+
 /// Production `libmpv2` (v7.0.1+) playback backend implementing [`PlaybackBackend`].
+///
+/// Automatically spawns a background software render pump thread when `vo=libmpv`
+/// is active, publishing decoded RGBA8 frames into [`SharedFrameBuffer`] on each
+/// libmpv update callback and joining cleanly before `Arc<Mpv>` drops.
 pub struct MpvBackend {
+    sw_render_shutdown: Arc<AtomicBool>,
+    sw_render_wake: Arc<(Mutex<bool>, Condvar)>,
+    sw_render_thread: Option<JoinHandle<()>>,
     mpv: Arc<Mpv>,
     state: PlaybackState,
     frame_buffer: SharedFrameBuffer,
@@ -65,10 +98,76 @@ impl MpvBackend {
         mpv.observe_property("chapter-list", Format::String, PROP_CHAPTER_LIST)
             .map_err(map_mpv_err)?;
 
+        let mpv = Arc::new(mpv);
+        let frame_buffer = SharedFrameBuffer::new();
+        let sw_render_shutdown = Arc::new(AtomicBool::new(false));
+        let sw_render_wake = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let sw_render_thread = if let Ok(mut renderer) =
+            MpvSwRenderer::new(Arc::clone(&mpv), frame_buffer.clone(), true)
+        {
+            let wake_cb = Arc::clone(&sw_render_wake);
+            renderer.set_update_callback(move || {
+                let (lock, cvar) = &*wake_cb;
+                if let Ok(mut dirty) = lock.lock() {
+                    *dirty = true;
+                    cvar.notify_one();
+                }
+            });
+
+            let mpv_for_thread = Arc::clone(&mpv);
+            let shutdown_for_thread = Arc::clone(&sw_render_shutdown);
+            let wake_for_thread = Arc::clone(&sw_render_wake);
+
+            thread::Builder::new()
+                .name("blitzplay-mpv-sw-render".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*wake_for_thread;
+                    while !shutdown_for_thread.load(Ordering::Acquire) {
+                        {
+                            let Ok(mut dirty) = lock.lock() else {
+                                break;
+                            };
+                            if !*dirty && !shutdown_for_thread.load(Ordering::Acquire) {
+                                let Ok((guard, _)) =
+                                    cvar.wait_timeout(dirty, Duration::from_millis(50))
+                                else {
+                                    break;
+                                };
+                                dirty = guard;
+                            }
+                            *dirty = false;
+                        }
+
+                        if shutdown_for_thread.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        let (w, h) = query_render_dimensions(&mpv_for_thread);
+                        let pts_ms = mpv_for_thread
+                            .get_property::<f64>("time-pos")
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .map(|s| (s * 1000.0) as i64)
+                            .unwrap_or(0);
+                        let _ = renderer.render_if_needed(w, h, pts_ms);
+                    }
+                    // Explicitly drop `MpvSwRenderer` inside the worker thread before
+                    // `MpvBackend::drop` finishes joining and releases `Arc<Mpv>`.
+                    drop(renderer);
+                })
+                .ok()
+        } else {
+            None
+        };
+
         Ok(Self {
-            mpv: Arc::new(mpv),
+            sw_render_shutdown,
+            sw_render_wake,
+            sw_render_thread,
+            mpv,
             state: PlaybackState::default(),
-            frame_buffer: SharedFrameBuffer::new(),
+            frame_buffer,
         })
     }
 
@@ -89,6 +188,20 @@ impl MpvBackend {
     fn apply_audio_filters(&self) -> EngineResult<()> {
         let chain = build_audio_filter_chain(&self.state.eq, &self.state.spatializer);
         self.mpv.set_property("af", chain).map_err(map_mpv_err)
+    }
+}
+
+impl Drop for MpvBackend {
+    fn drop(&mut self) {
+        self.sw_render_shutdown.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.sw_render_wake;
+        if let Ok(mut dirty) = lock.lock() {
+            *dirty = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.sw_render_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 

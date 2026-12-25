@@ -1,15 +1,19 @@
+#[cfg(not(target_arch = "wasm32"))]
 pub mod manager;
 pub mod parser;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod provision;
 pub mod types;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use manager::DownloadManager;
 pub use parser::{
     parse_metadata_json, parse_progress_line, parse_sha256_manifest, verify_sha256,
     PROGRESS_JSON_PREFIX, PROGRESS_TEMPLATE_ARG,
 };
-#[cfg(feature = "auto-provision")]
+#[cfg(all(not(target_arch = "wasm32"), feature = "auto-provision"))]
 pub use provision::{ensure_ytdlp_binary, ensure_ytdlp_binary_from};
+#[cfg(not(target_arch = "wasm32"))]
 pub use provision::{
     latest_release_download_url, managed_binary_path, platform_asset_name, resolve_ffmpeg_binary,
     resolve_ytdlp_binary, write_verified_binary_atomically, LATEST_SHA256SUMS_URL, YTDLP_BIN_ENV,
@@ -78,6 +82,7 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn atomic_binary_installer_verifies_hash_and_sets_executable() {
         let payload = b"#!/bin/sh\necho blitzplay\n";

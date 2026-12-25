@@ -1,0 +1,18 @@
+[package]
+name = "blitzplay-mpv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "libmpv2 playback backend and Blitz GPU frame bridge for blitzplay-engine"
+
+[features]
+default = []
+mpv-native = ["dep:libmpv2"]
+
+[dependencies]
+blitzplay-core.workspace = true
+libmpv2 = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true

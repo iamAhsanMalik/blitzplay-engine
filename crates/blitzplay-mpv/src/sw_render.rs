@@ -133,7 +133,7 @@ impl MpvSwRenderer {
             },
             mpv_render_param {
                 type_: mpv_render_param_type_MPV_RENDER_PARAM_SW_FORMAT,
-                data: b"rgb0\0".as_ptr() as *mut c_void,
+                data: c"rgb0".as_ptr() as *mut c_void,
             },
             mpv_render_param {
                 type_: mpv_render_param_type_MPV_RENDER_PARAM_SW_STRIDE,
@@ -157,7 +157,7 @@ impl MpvSwRenderer {
         }
 
         // Normalize the uninitialized "0" byte from libmpv's "rgb0" format to opaque alpha.
-        for px in self.rgba_buf.chunks_exact_mut(4) {
+        for px in self.rgba_buf.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
 

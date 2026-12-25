@@ -18,7 +18,9 @@ pub use surface::SharedFrameBuffer;
 #[cfg(feature = "mpv-native")]
 pub use sw_render::MpvSwRenderer;
 
-use blitzplay_core::{EngineResult, MockBackend, PlaybackBackend};
+#[cfg(not(feature = "mpv-native"))]
+use blitzplay_core::MockBackend;
+use blitzplay_core::{EngineResult, PlaybackBackend};
 
 /// Constructs the best available backend and its paired [`SharedFrameBuffer`]:
 /// [`MpvBackend`] when built with `mpv-native`, or [`MockBackend`] on Web/WASM and

@@ -33,7 +33,7 @@ jobs:
       - name: Install libmpv-dev
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv-dev pkg-config
 
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           components: clippy
 

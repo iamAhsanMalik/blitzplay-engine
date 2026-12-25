@@ -10,13 +10,19 @@ description = "Headless compound-style Dioxus 0.8 media player API powered by bl
 [features]
 default = []
 mpv-native = ["blitzplay-mpv/mpv-native"]
+auto-provision = ["blitzplay-dl/auto-provision"]
+blitz-surface = ["blitzplay-mpv/blitz-surface", "dep:dioxus-native-dom"]
 
 [dependencies]
 blitzplay-core.workspace = true
 blitzplay-dl.workspace = true
 blitzplay-mpv.workspace = true
 dioxus.workspace = true
+dioxus-native-dom = { workspace = true, optional = true }
 tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
 
 [dev-dependencies]
 dioxus-ssr = "=0.8.0-alpha.4"

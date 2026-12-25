@@ -4,7 +4,7 @@ pub mod context;
 pub use blitzplay_core as core;
 pub use blitzplay_dl as downloader;
 pub use blitzplay_mpv as mpv;
-pub use compound::Player;
+pub use compound::{use_downloader_form, DownloaderFormContext, Player};
 pub use context::{use_player, PlayerContext};
 
 #[cfg(test)]
@@ -23,12 +23,18 @@ mod tests {
                     Player::TimeDisplay {}
                     Player::VolumeControl {}
                 }
+                Player::Downloader { class: "bp-dl",
+                    Player::DownloaderUrlInput {}
+                    Player::DownloaderQualitySelect {}
+                    Player::DownloaderStartButton {}
+                    Player::DownloaderTaskList {}
+                }
             }
         }
     }
 
     #[test]
-    fn renders_compound_player_components_via_ssr() {
+    fn renders_compound_player_and_downloader_via_ssr() {
         let mut dom = VirtualDom::new(DemoPlayer);
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
@@ -39,5 +45,10 @@ mod tests {
         assert!(html.contains("data-blitzplay-time=\"true\""));
         assert!(html.contains("data-blitzplay-volume=\"true\""));
         assert!(html.contains("00:00 / 00:00"));
+        assert!(html.contains("data-blitzplay-downloader=\"true\""));
+        assert!(html.contains("data-blitzplay-dl-url=\"true\""));
+        assert!(html.contains("data-blitzplay-dl-quality=\"true\""));
+        assert!(html.contains("data-blitzplay-dl-start=\"true\""));
+        assert!(html.contains("data-blitzplay-dl-list=\"true\""));
     }
 }

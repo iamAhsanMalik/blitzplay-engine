@@ -1,35 +1,58 @@
 use blitzplay_core::{
     AbLoop, AspectMode, EngineResult, EqConfig, MediaSource, PlaybackBackend, PlaybackQueue,
-    PlaybackState, PlaybackStatus, QueueEntry, RepeatMode, SpatializerConfig, VideoEffectsConfig,
+    PlaybackState, PlaybackStatus, PlayerEvent, QueueEntry, RepeatMode, SpatializerConfig,
+    VideoEffectsConfig,
 };
-use blitzplay_dl::DownloadTask;
+use blitzplay_dl::{
+    DownloadProgress, DownloadRequest, DownloadStatus, DownloadTask, RemoteMediaMetadata,
+};
+use blitzplay_mpv::SharedFrameBuffer;
 use dioxus::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Reactive Dioxus handle exposed by `Player::Root` and consumed via [`use_player`].
 #[derive(Clone, Copy)]
 pub struct PlayerContext {
     backend: CopyValue<Box<dyn PlaybackBackend>>,
+    frame_buffer: CopyValue<SharedFrameBuffer>,
     pub state: Signal<PlaybackState>,
     pub queue: Signal<PlaybackQueue>,
     pub downloads: Signal<Vec<DownloadTask>>,
+    pub metadata_preview: Signal<Option<RemoteMediaMetadata>>,
+    pub is_fetching_metadata: Signal<bool>,
     pub last_error: Signal<Option<String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    download_cancels: CopyValue<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    next_task_seq: CopyValue<u64>,
 }
 
 impl PlayerContext {
-    pub(crate) fn new(backend: Box<dyn PlaybackBackend>) -> Self {
+    pub(crate) fn new(backend: Box<dyn PlaybackBackend>, frame_buffer: SharedFrameBuffer) -> Self {
         let initial_state = backend.state();
         Self {
             backend: CopyValue::new(backend),
+            frame_buffer: CopyValue::new(frame_buffer),
             state: Signal::new(initial_state),
             queue: Signal::new(PlaybackQueue::new()),
             downloads: Signal::new(Vec::new()),
+            metadata_preview: Signal::new(None),
+            is_fetching_metadata: Signal::new(false),
             last_error: Signal::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            download_cancels: CopyValue::new(HashMap::new()),
+            next_task_seq: CopyValue::new(1),
         }
     }
 
     pub fn backend_name(&self) -> &'static str {
         self.backend.read().backend_name()
+    }
+
+    /// Returns a cloneable handle to the shared RGBA8 frame buffer for Blitz GPU rendering.
+    pub fn frame_buffer(&self) -> SharedFrameBuffer {
+        self.frame_buffer.read().clone()
     }
 
     fn apply(&self, op: impl FnOnce(&mut dyn PlaybackBackend) -> EngineResult<()>) {
@@ -46,6 +69,57 @@ impl PlayerContext {
         match res {
             Ok(()) => err_sig.set(None),
             Err(err) => err_sig.set(Some(err.to_string())),
+        }
+    }
+
+    /// Non-blocking poll invoked by `Player::Root`'s event pump (60ms cadence on native).
+    /// Uses `try_write()` in a tight scope so no borrow is ever held across `.await`.
+    pub fn poll_events_and_sync(&self) {
+        let mut backend_cv = self.backend;
+        let polled = {
+            let Ok(mut b) = backend_cv.try_write() else {
+                return;
+            };
+            let events = b.poll_events();
+            if events.is_empty() {
+                return;
+            }
+            (events, b.state())
+        };
+
+        let (events, snapshot) = polled;
+        let mut state_sig = self.state;
+        state_sig.set(snapshot);
+
+        let mut hit_eof = false;
+        for ev in events {
+            match ev {
+                PlayerEvent::EndOfFile => hit_eof = true,
+                PlayerEvent::Error(msg) => {
+                    let mut err_sig = self.last_error;
+                    err_sig.set(Some(msg));
+                }
+                _ => {}
+            }
+        }
+
+        if hit_eof {
+            self.advance_on_eof();
+        }
+    }
+
+    /// Advances the queue on `EndOfFile` respecting `RepeatMode::One`, `All`, and `Off`.
+    pub(crate) fn advance_on_eof(&self) {
+        let mut q = self.queue;
+        let repeat = q.peek().repeat;
+        let next_source = match repeat {
+            RepeatMode::One => q.peek().current().map(|e| e.source.clone()),
+            RepeatMode::All | RepeatMode::Off => q.write().next_entry().map(|e| e.source.clone()),
+        };
+
+        if let Some(src) = next_source {
+            self.load(src);
+            self.play();
         }
     }
 
@@ -157,6 +231,211 @@ impl PlayerContext {
 
     pub fn is_playing(&self) -> bool {
         (self.state)().status == PlaybackStatus::Playing
+    }
+
+    fn alloc_task_id(&self) -> String {
+        let mut seq_cv = self.next_task_seq;
+        let id = {
+            let mut seq = seq_cv.write();
+            let current = *seq;
+            *seq += 1;
+            current
+        };
+        format!("dl-{id}")
+    }
+
+    /// Fetches remote media metadata (`yt-dlp --dump-single-json`) asynchronously
+    /// and stores the result in [`Self::metadata_preview`].
+    pub fn fetch_metadata(&self, url: String) {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut err_sig = self.last_error;
+            err_sig.set(Some(
+                "yt-dlp metadata fetch is unavailable on Web/WASM".into(),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut fetching_sig = self.is_fetching_metadata;
+            let mut preview_sig = self.metadata_preview;
+            let mut err_sig = self.last_error;
+            fetching_sig.set(true);
+            err_sig.set(None);
+
+            spawn(async move {
+                let manager_res = resolve_or_provision_manager().await;
+                let res = match manager_res {
+                    Ok(mgr) => mgr.fetch_metadata(&trimmed, true).await,
+                    Err(e) => Err(e),
+                };
+                match res {
+                    Ok(meta) => {
+                        preview_sig.set(Some(meta));
+                        err_sig.set(None);
+                    }
+                    Err(err) => {
+                        err_sig.set(Some(err.to_string()));
+                    }
+                }
+                fetching_sig.set(false);
+            });
+        }
+    }
+
+    /// Starts an asynchronous download task, streaming live progress into [`Self::downloads`].
+    pub fn start_download(&self, req: DownloadRequest) -> String {
+        let task_id = self.alloc_task_id();
+        let initial_title = req.url.clone();
+        let task = DownloadTask {
+            id: task_id.clone(),
+            url: req.url.clone(),
+            title: initial_title,
+            quality: req.quality.clone(),
+            status: DownloadStatus::Queued,
+            progress: DownloadProgress::default(),
+            output_path: None,
+            error: None,
+        };
+
+        let mut downloads_sig = self.downloads;
+        downloads_sig.write().push(task);
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(t) = downloads_sig.write().iter_mut().find(|t| t.id == task_id) {
+                t.status = DownloadStatus::Failed;
+                t.error = Some("yt-dlp downloads are unavailable on Web/WASM".into());
+            }
+            return task_id;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let mut cancels_cv = self.download_cancels;
+            cancels_cv.write().insert(task_id.clone(), cancel_tx);
+
+            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(64);
+            let id_for_progress = task_id.clone();
+            let mut downloads_for_progress = self.downloads;
+
+            spawn(async move {
+                while let Some(prog) = progress_rx.recv().await {
+                    let mut list = downloads_for_progress.write();
+                    if let Some(item) = list.iter_mut().find(|t| t.id == id_for_progress) {
+                        item.status = DownloadStatus::Downloading;
+                        item.progress = prog;
+                    }
+                }
+            });
+
+            let id_for_run = task_id.clone();
+            let mut downloads_for_run = self.downloads;
+            let mut cancels_for_run = self.download_cancels;
+            let mut err_sig = self.last_error;
+
+            spawn(async move {
+                let manager_res = resolve_or_provision_manager().await;
+                let run_res = match manager_res {
+                    Ok(mgr) => {
+                        {
+                            let mut list = downloads_for_run.write();
+                            if let Some(item) = list.iter_mut().find(|t| t.id == id_for_run) {
+                                item.status = DownloadStatus::Downloading;
+                            }
+                        }
+                        mgr.download(&req, progress_tx, cancel_rx).await
+                    }
+                    Err(e) => Err(e),
+                };
+
+                cancels_for_run.write().remove(&id_for_run);
+
+                let mut list = downloads_for_run.write();
+                if let Some(item) = list.iter_mut().find(|t| t.id == id_for_run) {
+                    match run_res {
+                        Ok(path) => {
+                            item.status = DownloadStatus::Completed;
+                            item.progress.percent = 100.0;
+                            item.output_path = Some(path);
+                            item.error = None;
+                        }
+                        Err(blitzplay_dl::DownloaderError::Cancelled) => {
+                            item.status = DownloadStatus::Cancelled;
+                        }
+                        Err(err) => {
+                            item.status = DownloadStatus::Failed;
+                            item.error = Some(err.to_string());
+                            err_sig.set(Some(err.to_string()));
+                        }
+                    }
+                }
+            });
+
+            task_id
+        }
+    }
+
+    /// Cancels an active download task by id.
+    pub fn cancel_download(&self, task_id: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut cancels_cv = self.download_cancels;
+            let removed = cancels_cv.write().remove(task_id);
+            if let Some(tx) = removed {
+                let _ = tx.send(true);
+            }
+        }
+        let mut downloads_sig = self.downloads;
+        let mut list = downloads_sig.write();
+        if let Some(item) = list.iter_mut().find(|t| t.id == task_id) {
+            if matches!(
+                item.status,
+                DownloadStatus::Queued
+                    | DownloadStatus::FetchingMetadata
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::PostProcessing
+            ) {
+                item.status = DownloadStatus::Cancelled;
+            }
+        }
+    }
+
+    /// Removes a download task from [`Self::downloads`] (cancelling it first if active).
+    pub fn remove_download(&self, task_id: &str) {
+        self.cancel_download(task_id);
+        let mut downloads_sig = self.downloads;
+        downloads_sig.write().retain(|t| t.id != task_id);
+    }
+
+    /// Removes all finished (`Completed`, `Cancelled`, `Failed`) tasks from [`Self::downloads`].
+    pub fn clear_completed_downloads(&self) {
+        let mut downloads_sig = self.downloads;
+        downloads_sig.write().retain(|t| {
+            !matches!(
+                t.status,
+                DownloadStatus::Completed | DownloadStatus::Cancelled | DownloadStatus::Failed
+            )
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn resolve_or_provision_manager(
+) -> blitzplay_dl::DownloaderResult<blitzplay_dl::DownloadManager> {
+    #[cfg(feature = "auto-provision")]
+    {
+        let bin = blitzplay_dl::ensure_ytdlp_binary().await?;
+        let ffmpeg = blitzplay_dl::resolve_ffmpeg_binary(Some(&bin));
+        Ok(blitzplay_dl::DownloadManager::with_binaries(bin, ffmpeg))
+    }
+    #[cfg(not(feature = "auto-provision"))]
+    {
+        blitzplay_dl::DownloadManager::discover()
     }
 }
 

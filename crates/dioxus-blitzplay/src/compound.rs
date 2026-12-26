@@ -316,6 +316,7 @@ pub mod Player {
                         embed_subtitles,
                         embed_thumbnail,
                         subtitle_langs: None,
+                        allow_playlist: false,
                     };
                     ctx.start_download(req);
                     form.url.set(String::new());

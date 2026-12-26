@@ -317,7 +317,12 @@ impl PlaybackBackend for MpvBackend {
 
     fn play(&mut self) -> EngineResult<()> {
         self.mpv.set_property("pause", false).map_err(map_mpv_err)?;
-        self.state.status = PlaybackStatus::Playing;
+        if !matches!(
+            self.state.status,
+            PlaybackStatus::Loading | PlaybackStatus::Buffering
+        ) {
+            self.state.status = PlaybackStatus::Playing;
+        }
         Ok(())
     }
 
@@ -560,8 +565,14 @@ impl PlaybackBackend for MpvBackend {
                         self.state.position_secs = safe_seek;
                     }
                     let paused = self.mpv.get_property::<bool>("pause").unwrap_or(false);
+                    let buffering = self
+                        .mpv
+                        .get_property::<bool>("paused-for-cache")
+                        .unwrap_or(false);
                     let status = if paused {
                         PlaybackStatus::Paused
+                    } else if buffering {
+                        PlaybackStatus::Buffering
                     } else {
                         PlaybackStatus::Playing
                     };
@@ -574,7 +585,8 @@ impl PlaybackBackend for MpvBackend {
                         out.push(PlayerEvent::EndOfFile);
                     } else if reason == mpv_end_file_reason::Error {
                         self.pending_audio_url = None;
-                        self.state.status = PlaybackStatus::Idle;
+                        self.state.status = PlaybackStatus::Error;
+                        out.push(PlayerEvent::StatusChanged(PlaybackStatus::Error));
                         out.push(PlayerEvent::Error(
                             "Stream failed to open or ended unexpectedly".into(),
                         ));
@@ -600,13 +612,21 @@ impl PlaybackBackend for MpvBackend {
                         });
                     }
                     (PROP_PAUSE, PropertyData::Flag(paused)) => {
+                        // Do not clear Loading before Event::FileLoaded confirms the stream opened.
+                        if matches!(self.state.status, PlaybackStatus::Loading) && !paused {
+                            continue;
+                        }
                         let status = if paused {
                             PlaybackStatus::Paused
+                        } else if matches!(self.state.status, PlaybackStatus::Buffering) {
+                            PlaybackStatus::Buffering
                         } else {
                             PlaybackStatus::Playing
                         };
-                        self.state.status = status;
-                        out.push(PlayerEvent::StatusChanged(status));
+                        if status != self.state.status {
+                            self.state.status = status;
+                            out.push(PlayerEvent::StatusChanged(status));
+                        }
                     }
                     (PROP_PAUSED_FOR_CACHE, PropertyData::Flag(buffering)) => {
                         let status = if buffering {

@@ -115,15 +115,32 @@ pub fn managed_quickjs_path() -> Option<PathBuf> {
     Some(base.join("blitzplay").join("bin").join(name))
 }
 
+fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
 /// Resolves `yt-dlp` in priority order:
 /// 1. `BLITZPLAY_YTDLP_BIN` environment variable
-/// 2. Managed binary under user cache directory (`~/.cache/blitzplay/bin/...`)
-/// 3. `yt-dlp` / `yt-dlp.exe` on `PATH`
+/// 2. Bundled binary next to the current executable (`blitzplay.exe` directory)
+/// 3. Managed binary under user cache directory (`~/.cache/blitzplay/bin/...`)
+/// 4. `yt-dlp` / `yt-dlp.exe` on `PATH`
 pub fn resolve_ytdlp_binary() -> DownloaderResult<PathBuf> {
     if let Ok(explicit) = std::env::var(YTDLP_BIN_ENV) {
         let p = PathBuf::from(explicit);
         if p.is_file() {
             return Ok(p);
+        }
+    }
+
+    let default_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+    if let Some(exe_dir) = current_exe_dir() {
+        for name in [platform_asset_name(), default_name] {
+            let bundled = exe_dir.join(name);
+            if bundled.is_file() {
+                return Ok(bundled);
+            }
         }
     }
 
@@ -133,18 +150,14 @@ pub fn resolve_ytdlp_binary() -> DownloaderResult<PathBuf> {
         }
     }
 
-    if let Some(found) = find_on_path(if cfg!(windows) {
-        "yt-dlp.exe"
-    } else {
-        "yt-dlp"
-    }) {
+    if let Some(found) = find_on_path(default_name) {
         return Ok(found);
     }
 
     Err(DownloaderError::BinaryNotFound)
 }
 
-/// Checks whether `ffmpeg` is available on `PATH` or alongside the `yt-dlp` binary.
+/// Checks whether `ffmpeg` is available alongside `yt-dlp`, next to the current executable, or on `PATH`.
 pub fn resolve_ffmpeg_binary(ytdlp_path: Option<&Path>) -> Option<PathBuf> {
     let bin_name = if cfg!(windows) {
         "ffmpeg.exe"
@@ -155,6 +168,12 @@ pub fn resolve_ffmpeg_binary(ytdlp_path: Option<&Path>) -> Option<PathBuf> {
         let sibling = dir.join(bin_name);
         if sibling.is_file() {
             return Some(sibling);
+        }
+    }
+    if let Some(exe_dir) = current_exe_dir() {
+        let bundled = exe_dir.join(bin_name);
+        if bundled.is_file() {
+            return Some(bundled);
         }
     }
     find_on_path(bin_name)
@@ -182,6 +201,7 @@ pub fn resolve_js_runtimes(ytdlp_path: Option<&Path>) -> Vec<JsRuntime> {
 
     let mut found = Vec::new();
     let ytdlp_dir = ytdlp_path.and_then(Path::parent);
+    let exe_dir = current_exe_dir();
     let managed_dir = managed_binary_path().and_then(|p| p.parent().map(Path::to_path_buf));
 
     for &(kind, bin_name) in specs {
@@ -191,6 +211,14 @@ pub fn resolve_js_runtimes(ytdlp_path: Option<&Path>) -> Vec<JsRuntime> {
             let sibling = dir.join(bin_name);
             if sibling.is_file() {
                 candidate = Some(sibling);
+            }
+        }
+        if candidate.is_none() {
+            if let Some(ref dir) = exe_dir {
+                let bundled = dir.join(bin_name);
+                if bundled.is_file() {
+                    candidate = Some(bundled);
+                }
             }
         }
         if candidate.is_none() {

@@ -24,32 +24,67 @@ const PROP_PAUSE: u64 = 3;
 const PROP_MEDIA_TITLE: u64 = 4;
 const PROP_TRACK_LIST: u64 = 5;
 const PROP_CHAPTER_LIST: u64 = 6;
+const PROP_PAUSED_FOR_CACHE: u64 = 7;
 
 const DEFAULT_SW_WIDTH: u32 = 1280;
 const DEFAULT_SW_HEIGHT: u32 = 720;
-const MAX_SW_WIDTH: u32 = 3840;
-const MAX_SW_HEIGHT: u32 = 2160;
+const MAX_SW_WIDTH: u32 = 1920;
+const MAX_SW_HEIGHT: u32 = 1080;
 
 fn map_mpv_err(err: libmpv2::Error) -> EngineError {
     EngineError::Backend(format!("libmpv2 error: {err:?}"))
 }
 
+/// Extracts `(video_url, audio_url)` from a BlitzPlay length-prefixed EDL URI
+/// (`edl://%<vlen>%<video_url>;!new_stream;%<alen>%<audio_url>`).
+fn split_edl_av_uri(uri: &str) -> Option<(String, String)> {
+    let rest = uri.strip_prefix("edl://%")?;
+    let (vlen_str, after_vlen) = rest.split_once('%')?;
+    let vlen: usize = vlen_str.parse().ok()?;
+    if after_vlen.len() < vlen {
+        return None;
+    }
+    let video_url = &after_vlen[..vlen];
+    let after_video = after_vlen[vlen..].strip_prefix(";!new_stream;%")?;
+    let (alen_str, after_alen) = after_video.split_once('%')?;
+    let alen: usize = alen_str.parse().ok()?;
+    if after_alen.len() < alen {
+        return None;
+    }
+    let audio_url = &after_alen[..alen];
+    if video_url.is_empty() || audio_url.is_empty() {
+        return None;
+    }
+    Some((video_url.to_string(), audio_url.to_string()))
+}
+
 fn query_render_dimensions(mpv: &Mpv) -> (u32, u32) {
-    let w = mpv
+    let raw_w = mpv
         .get_property::<i64>("video-params/w")
         .or_else(|_| mpv.get_property::<i64>("dwidth"))
         .ok()
         .filter(|&v| v > 0)
-        .map(|v| (v as u32).clamp(1, MAX_SW_WIDTH))
+        .map(|v| v as u32)
         .unwrap_or(DEFAULT_SW_WIDTH);
-    let h = mpv
+    let raw_h = mpv
         .get_property::<i64>("video-params/h")
         .or_else(|_| mpv.get_property::<i64>("dheight"))
         .ok()
         .filter(|&v| v > 0)
-        .map(|v| (v as u32).clamp(1, MAX_SW_HEIGHT))
+        .map(|v| v as u32)
         .unwrap_or(DEFAULT_SW_HEIGHT);
-    (w, h)
+
+    // Preserve aspect ratio while capping software render resolution to 1080p
+    // so 4K/8K 400Mbps HEVC stays smooth and responsive on CPU frame blits.
+    if raw_w <= MAX_SW_WIDTH && raw_h <= MAX_SW_HEIGHT {
+        return (raw_w.max(1), raw_h.max(1));
+    }
+    let scale_w = f64::from(MAX_SW_WIDTH) / f64::from(raw_w);
+    let scale_h = f64::from(MAX_SW_HEIGHT) / f64::from(raw_h);
+    let scale = scale_w.min(scale_h);
+    let w = ((f64::from(raw_w) * scale).round() as u32).clamp(2, MAX_SW_WIDTH) & !1;
+    let h = ((f64::from(raw_h) * scale).round() as u32).clamp(2, MAX_SW_HEIGHT) & !1;
+    (w.max(2), h.max(2))
 }
 
 /// Production `libmpv2` (v7.0.1+) playback backend implementing [`PlaybackBackend`].
@@ -74,10 +109,33 @@ impl MpvBackend {
             init.set_option("ytdl", if config.ytdl { "yes" } else { "no" })?;
             init.set_option("sub-font", config.sub_font.as_str())?;
             init.set_option("sub-ass-shaper", config.sub_ass_shaper.as_str())?;
-            init.set_option(
-                "demuxer-max-bytes",
-                format!("{}MiB", config.demuxer_max_bytes_mib),
-            )?;
+
+            // Explicit audio setup so Windows/macOS/Linux always output sound reliably.
+            let _ = init.set_option("audio", "auto");
+            let _ = init.set_option("aid", "auto");
+            let _ = init.set_option("mute", "no");
+            let _ = init.set_option("volume", "100");
+            let _ = init.set_option("volume-max", "200");
+            let _ = init.set_option("audio-client-name", "BlitzPlay");
+            #[cfg(target_os = "windows")]
+            let _ = init.set_option("ao", "wasapi,winmm,openal,sdl");
+            #[cfg(target_os = "macos")]
+            let _ = init.set_option("ao", "coreaudio,avfoundation,sdl");
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let _ = init.set_option("ao", "pipewire,pulse,alsa,sdl");
+
+            // Ultra-fast seeking & high-bitrate 4K/400Mbps HEVC + network stream tuning.
+            let _ = init.set_option("keep-open", "yes");
+            let _ = init.set_option("hr-seek", "no");
+            let _ = init.set_option("vd-lavc-threads", "0");
+            let _ = init.set_option("vd-lavc-fast", "yes");
+            let _ = init.set_option("sws-scaler", "fast-bilinear");
+            let _ = init.set_option("cache", "yes");
+            let max_mib = config.demuxer_max_bytes_mib.max(256);
+            init.set_option("demuxer-max-bytes", format!("{max_mib}MiB"))?;
+            let _ = init.set_option("demuxer-max-back-bytes", "128MiB");
+            let _ = init.set_option("demuxer-readahead-secs", "30");
+
             if let Some(ref ytdl_path) = config.ytdl_path {
                 init.set_option("script-opts", format!("ytdl_hook-ytdl_path={ytdl_path}"))?;
             }
@@ -97,6 +155,7 @@ impl MpvBackend {
             .map_err(map_mpv_err)?;
         mpv.observe_property("chapter-list", Format::String, PROP_CHAPTER_LIST)
             .map_err(map_mpv_err)?;
+        let _ = mpv.observe_property("paused-for-cache", Format::Flag, PROP_PAUSED_FOR_CACHE);
 
         let mpv = Arc::new(mpv);
         let frame_buffer = SharedFrameBuffer::new();
@@ -215,9 +274,23 @@ impl PlaybackBackend for MpvBackend {
         if uri.trim().is_empty() {
             return Err(EngineError::InvalidSource("empty media source".into()));
         }
-        self.mpv
-            .command("loadfile", &[uri.as_str(), "replace"])
-            .map_err(map_mpv_err)?;
+
+        // Split adaptive YouTube DASH video+audio EDL URIs into `audio-files` + `loadfile`
+        // so libmpv plays synced audio reliably on every platform.
+        if let Some((video_url, audio_url)) = split_edl_av_uri(&uri) {
+            let _ = self.mpv.set_property("audio-files", audio_url.as_str());
+            let _ = self.mpv.set_property("aid", "auto");
+            self.mpv
+                .command("loadfile", &[video_url.as_str(), "replace"])
+                .map_err(map_mpv_err)?;
+        } else {
+            let _ = self.mpv.set_property("audio-files", "");
+            let _ = self.mpv.set_property("aid", "auto");
+            self.mpv
+                .command("loadfile", &[uri.as_str(), "replace"])
+                .map_err(map_mpv_err)?;
+        }
+
         self.state.source = Some(source);
         self.state.status = PlaybackStatus::Loading;
         Ok(())
@@ -244,6 +317,7 @@ impl PlaybackBackend for MpvBackend {
     }
 
     fn stop(&mut self) -> EngineResult<()> {
+        let _ = self.mpv.set_property("audio-files", "");
         self.mpv.command("stop", &[]).map_err(map_mpv_err)?;
         self.frame_buffer.clear();
         self.state.status = PlaybackStatus::Idle;
@@ -258,12 +332,34 @@ impl PlaybackBackend for MpvBackend {
                 reason: "must be finite".into(),
             });
         }
-        let target = format!("{:.3}", seconds.max(0.0));
-        self.mpv
-            .command("seek", &[target.as_str(), "absolute"])
-            .map_err(map_mpv_err)?;
-        self.state.position_secs = seconds.max(0.0);
-        Ok(())
+        let clamped = if self.state.duration_secs > 0.5 {
+            seconds.clamp(0.0, (self.state.duration_secs - 0.1).max(0.0))
+        } else {
+            seconds.max(0.0)
+        };
+        if self.state.source.is_none() || self.state.status == PlaybackStatus::Idle {
+            self.state.position_secs = clamped;
+            return Ok(());
+        }
+        let target = format!("{clamped:.3}");
+        match self
+            .mpv
+            .command("seek", &[target.as_str(), "absolute+keyframes"])
+        {
+            Ok(()) => {
+                self.state.position_secs = clamped;
+                Ok(())
+            }
+            Err(libmpv2::Error::Raw(-9)) => {
+                // MPV_ERROR_COMMAND (-9) happens transiently when seeking while a stream
+                // is still opening, unseekable, or rapidly scrubbed. Fall back to setting
+                // `time-pos` directly without surfacing a fatal error banner.
+                let _ = self.mpv.set_property("time-pos", clamped);
+                self.state.position_secs = clamped;
+                Ok(())
+            }
+            Err(err) => Err(map_mpv_err(err)),
+        }
     }
 
     fn set_volume(&mut self, volume_pct: f64) -> EngineResult<()> {
@@ -432,6 +528,19 @@ impl PlaybackBackend for MpvBackend {
                         };
                         self.state.status = status;
                         out.push(PlayerEvent::StatusChanged(status));
+                    }
+                    (PROP_PAUSED_FOR_CACHE, PropertyData::Flag(buffering)) => {
+                        let status = if buffering {
+                            PlaybackStatus::Buffering
+                        } else if self.state.status == PlaybackStatus::Buffering {
+                            PlaybackStatus::Playing
+                        } else {
+                            self.state.status
+                        };
+                        if status != self.state.status {
+                            self.state.status = status;
+                            out.push(PlayerEvent::StatusChanged(status));
+                        }
                     }
                     (PROP_MEDIA_TITLE, PropertyData::Str(title)) => {
                         self.state.title = title.to_string();

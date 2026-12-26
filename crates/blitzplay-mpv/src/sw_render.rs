@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 /// Safe wrapper around `libmpv2_sys`'s software render context (`MPV_RENDER_API_TYPE_SW`).
 ///
-/// Renders frames into a reused RGBA8 buffer (`"rgb0"` with opaque alpha normalization)
-/// and publishes them into [`SharedFrameBuffer`] for consumption by Blitz Native's GPU surface.
+/// Renders frames directly into an opaque RGBA8 buffer (`"rgba"`) without a per-pixel
+/// alpha fixup pass and publishes them into [`SharedFrameBuffer`] for Blitz Native's GPU surface.
 ///
 /// Field ordering guarantees `mpv_render_context_free` runs in [`Drop`] strictly BEFORE
 /// the underlying [`Mpv`] handle is dropped.
@@ -121,7 +121,7 @@ impl MpvSwRenderer {
         let stride = (width as usize).saturating_mul(4);
         let required_len = stride.saturating_mul(height as usize);
         if self.rgba_buf.len() != required_len {
-            self.rgba_buf.resize(required_len, 0);
+            self.rgba_buf.resize(required_len, 255);
         }
 
         let mut size: [c_int; 2] = [width as c_int, height as c_int];
@@ -133,7 +133,7 @@ impl MpvSwRenderer {
             },
             mpv_render_param {
                 type_: mpv_render_param_type_MPV_RENDER_PARAM_SW_FORMAT,
-                data: c"rgb0".as_ptr() as *mut c_void,
+                data: c"rgba".as_ptr() as *mut c_void,
             },
             mpv_render_param {
                 type_: mpv_render_param_type_MPV_RENDER_PARAM_SW_STRIDE,
@@ -154,11 +154,6 @@ impl MpvSwRenderer {
             return Err(EngineError::Backend(format!(
                 "mpv_render_context_render(sw) failed with code {err}"
             )));
-        }
-
-        // Normalize the uninitialized "0" byte from libmpv's "rgb0" format to opaque alpha.
-        for px in self.rgba_buf.as_chunks_mut::<4>().0 {
-            px[3] = 255;
         }
 
         self.frame_buf

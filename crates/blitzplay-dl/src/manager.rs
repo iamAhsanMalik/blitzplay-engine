@@ -1,4 +1,6 @@
-use crate::parser::{parse_metadata_json, parse_progress_line, PROGRESS_TEMPLATE_ARG};
+use crate::parser::{
+    parse_metadata_json, parse_progress_line, parse_status_line, PROGRESS_TEMPLATE_ARG,
+};
 use crate::provision::{resolve_ffmpeg_binary, resolve_ytdlp_binary};
 use crate::types::{
     DownloadProgress, DownloadRequest, DownloaderError, DownloaderResult, RemoteMediaMetadata,
@@ -22,7 +24,8 @@ fn configure_command(binary: &Path) -> Command {
     cmd
 }
 
-/// Thin, async `yt-dlp` process manager with cancellation and real-time progress events.
+/// Thin, async `yt-dlp` process manager with cancellation, playlist support,
+/// 16-thread concurrent fragments, and real-time progress events.
 #[derive(Clone, Debug)]
 pub struct DownloadManager {
     ytdlp_path: PathBuf,
@@ -81,7 +84,8 @@ impl DownloadManager {
         parse_metadata_json(&stdout)
     }
 
-    /// Runs a download with live [`DownloadProgress`] updates and cooperative cancellation.
+    /// Runs a high-speed multi-threaded download with live [`DownloadProgress`] updates
+    /// and cooperative cancellation.
     ///
     /// Returns the exact final path reported by `yt-dlp --print after_move:filepath`.
     pub async fn download(
@@ -100,16 +104,46 @@ impl DownloadManager {
 
         tokio::fs::create_dir_all(&request.output_dir).await?;
 
+        let _ = progress_tx
+            .send(DownloadProgress {
+                phase: Some("Fetching stream info...".to_string()),
+                ..DownloadProgress::default()
+            })
+            .await;
+
         let mut cmd = configure_command(&self.ytdlp_path);
-        cmd.arg("--newline")
+        // Note: `--print` implicitly enables `--quiet` in yt-dlp, so `--no-quiet` + `--progress`
+        // are required so live progress templates & post-processing phases actually stream out.
+        cmd.arg("--no-quiet")
+            .arg("--progress")
+            .arg("--newline")
             .arg("--no-colors")
             .arg("--no-simulate")
+            .arg("--continue")
+            .arg("--concurrent-fragments")
+            .arg("16")
+            .arg("--http-chunk-size")
+            .arg("10M")
+            .arg("--buffer-size")
+            .arg("16K")
+            .arg("--retries")
+            .arg("10")
+            .arg("--fragment-retries")
+            .arg("10")
             .arg("--progress-template")
             .arg(PROGRESS_TEMPLATE_ARG)
             .arg("--print")
             .arg("after_move:filepath")
             .arg("-P")
             .arg(&request.output_dir);
+
+        if request.allow_playlist {
+            cmd.arg("--yes-playlist")
+                .arg("-o")
+                .arg("%(playlist_title,title)s/%(playlist_index)02d - %(title)s.%(ext)s");
+        } else {
+            cmd.arg("--no-playlist");
+        }
 
         if let Some(ref ffmpeg) = self.ffmpeg_path {
             if let Some(dir) = ffmpeg.parent() {
@@ -145,10 +179,25 @@ impl DownloadManager {
             .take()
             .ok_or_else(|| DownloaderError::Parse("missing child stderr".into()))?;
 
+        let stderr_tx = progress_tx.clone();
         let stderr_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             let mut buf = String::new();
             while let Ok(Some(line)) = reader.next_line().await {
+                if let Some(progress) = parse_progress_line(&line) {
+                    let _ = stderr_tx.send(progress).await;
+                    continue;
+                }
+                if let Some((phase, title, is_post)) = parse_status_line(&line) {
+                    let _ = stderr_tx
+                        .send(DownloadProgress {
+                            percent: if is_post { 100.0 } else { 0.0 },
+                            phase,
+                            title,
+                            ..DownloadProgress::default()
+                        })
+                        .await;
+                }
                 if !buf.is_empty() {
                     buf.push('\n');
                 }
@@ -173,6 +222,15 @@ impl DownloadManager {
                         Some(line) => {
                             if let Some(progress) = parse_progress_line(&line) {
                                 let _ = progress_tx.send(progress).await;
+                            } else if let Some((phase, title, is_post)) = parse_status_line(&line) {
+                                let _ = progress_tx
+                                    .send(DownloadProgress {
+                                        percent: if is_post { 100.0 } else { 0.0 },
+                                        phase,
+                                        title,
+                                        ..DownloadProgress::default()
+                                    })
+                                    .await;
                             } else {
                                 let trimmed = line.trim();
                                 if !trimmed.is_empty() && !trimmed.starts_with('[') {

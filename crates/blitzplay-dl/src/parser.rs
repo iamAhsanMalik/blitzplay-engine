@@ -17,18 +17,42 @@ struct RawProgressJson {
     total_bytes_estimate: Option<u64>,
     speed: Option<f64>,
     eta: Option<f64>,
+    status: Option<String>,
+    filename: Option<String>,
 }
 
-/// Parses a single stdout line emitted via [`PROGRESS_TEMPLATE_ARG`].
+fn title_from_filename(raw: &str) -> Option<String> {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())?;
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base).trim();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+/// Parses a single stdout/stderr line emitted via [`PROGRESS_TEMPLATE_ARG`].
 pub fn parse_progress_line(line: &str) -> Option<DownloadProgress> {
-    let payload = line.trim().strip_prefix(PROGRESS_JSON_PREFIX)?;
+    let trimmed = line.trim();
+    let idx = trimmed.find(PROGRESS_JSON_PREFIX)?;
+    let payload = trimmed[idx + PROGRESS_JSON_PREFIX.len()..].trim();
     let raw: RawProgressJson = serde_json::from_str(payload).ok()?;
     let downloaded = raw.downloaded_bytes.unwrap_or(0);
     let total = raw.total_bytes.or(raw.total_bytes_estimate);
     let percent = match total {
         Some(t) if t > 0 => ((downloaded as f64 / t as f64) * 100.0).clamp(0.0, 100.0),
+        _ if raw.status.as_deref() == Some("finished") => 100.0,
         _ => 0.0,
     };
+    let phase = match raw.status.as_deref() {
+        Some("finished") => Some("Finalizing stream...".to_string()),
+        _ => Some("Downloading (16 threads)".to_string()),
+    };
+    let title = raw.filename.as_deref().and_then(title_from_filename);
     Some(DownloadProgress {
         percent,
         downloaded_bytes: downloaded,
@@ -38,7 +62,37 @@ pub fn parse_progress_line(line: &str) -> Option<DownloadProgress> {
             .eta
             .filter(|e| e.is_finite() && *e >= 0.0)
             .map(|e| e.round() as u64),
+        phase,
+        title,
     })
+}
+
+/// Parses non-JSON yt-dlp status lines (playlist progress, merging, extracting, destination title).
+pub fn parse_status_line(line: &str) -> Option<(Option<String>, Option<String>, bool)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("[download] Downloading item ") {
+        return Some((Some(format!("Playlist item {rest}")), None, false));
+    }
+    if let Some(rest) = trimmed.strip_prefix("[download] Destination:") {
+        let title = title_from_filename(rest);
+        return Some((Some("Downloading (16 threads)".to_string()), title, false));
+    }
+    if trimmed.starts_with("[Merger]") {
+        return Some((Some("Merging video & audio...".to_string()), None, true));
+    }
+    if trimmed.starts_with("[ExtractAudio]") {
+        return Some((Some("Extracting audio...".to_string()), None, true));
+    }
+    if trimmed.starts_with("[EmbedThumbnail]") || trimmed.starts_with("[EmbedSubtitle]") {
+        return Some((Some("Embedding metadata...".to_string()), None, true));
+    }
+    if trimmed.starts_with("[youtube]") || trimmed.starts_with("[info]") {
+        return Some((Some("Fetching stream info...".to_string()), None, false));
+    }
+    None
 }
 
 #[derive(Debug, Deserialize)]

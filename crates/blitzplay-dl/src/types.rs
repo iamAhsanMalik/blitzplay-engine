@@ -131,6 +131,9 @@ pub struct DownloadRequest {
     pub embed_subtitles: bool,
     pub embed_thumbnail: bool,
     pub subtitle_langs: Option<String>,
+    /// When `true`, downloads all items in a playlist (`--yes-playlist`) into a playlist subfolder.
+    #[serde(default)]
+    pub allow_playlist: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -175,6 +178,12 @@ pub struct DownloadProgress {
     pub total_bytes: Option<u64>,
     pub speed_bytes_per_sec: Option<f64>,
     pub eta_secs: Option<u64>,
+    /// Human-readable processing phase (e.g. `"Fetching metadata..."`, `"Merging with ffmpeg..."`, `"Playlist 2/10"`).
+    #[serde(default)]
+    pub phase: Option<String>,
+    /// Live resolved media title discovered during download.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

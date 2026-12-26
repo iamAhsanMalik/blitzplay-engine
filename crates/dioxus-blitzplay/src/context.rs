@@ -295,8 +295,11 @@ impl PlayerContext {
             url: req.url.clone(),
             title: initial_title,
             quality: req.quality.clone(),
-            status: DownloadStatus::Queued,
-            progress: DownloadProgress::default(),
+            status: DownloadStatus::FetchingMetadata,
+            progress: DownloadProgress {
+                phase: Some("Starting yt-dlp...".to_string()),
+                ..DownloadProgress::default()
+            },
             output_path: None,
             error: None,
         };
@@ -319,7 +322,7 @@ impl PlayerContext {
             let mut cancels_cv = self.download_cancels;
             cancels_cv.write().insert(task_id.clone(), cancel_tx);
 
-            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(64);
+            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<DownloadProgress>(64);
             let id_for_progress = task_id.clone();
             let mut downloads_for_progress = self.downloads;
 
@@ -327,8 +330,42 @@ impl PlayerContext {
                 while let Some(prog) = progress_rx.recv().await {
                     let mut list = downloads_for_progress.write();
                     if let Some(item) = list.iter_mut().find(|t| t.id == id_for_progress) {
-                        item.status = DownloadStatus::Downloading;
-                        item.progress = prog;
+                        if let Some(ref title) = prog.title {
+                            if !title.trim().is_empty() {
+                                item.title = title.clone();
+                            }
+                        }
+                        let is_phase_only = prog.downloaded_bytes == 0
+                            && prog.total_bytes.is_none()
+                            && prog.speed_bytes_per_sec.is_none();
+                        if let Some(ref phase) = prog.phase {
+                            let lower = phase.to_ascii_lowercase();
+                            if lower.contains("merging")
+                                || lower.contains("extracting")
+                                || lower.contains("embedding")
+                                || lower.contains("finalizing")
+                            {
+                                item.status = DownloadStatus::PostProcessing;
+                            } else if lower.contains("fetching") {
+                                item.status = DownloadStatus::FetchingMetadata;
+                            } else {
+                                item.status = DownloadStatus::Downloading;
+                            }
+                            item.progress.phase = Some(phase.clone());
+                        } else {
+                            item.status = DownloadStatus::Downloading;
+                        }
+                        if !is_phase_only {
+                            item.progress.percent = prog.percent;
+                            item.progress.downloaded_bytes = prog.downloaded_bytes;
+                            if prog.total_bytes.is_some() {
+                                item.progress.total_bytes = prog.total_bytes;
+                            }
+                            item.progress.speed_bytes_per_sec = prog.speed_bytes_per_sec;
+                            item.progress.eta_secs = prog.eta_secs;
+                        } else if prog.percent > item.progress.percent {
+                            item.progress.percent = prog.percent;
+                        }
                     }
                 }
             });
@@ -345,7 +382,8 @@ impl PlayerContext {
                         {
                             let mut list = downloads_for_run.write();
                             if let Some(item) = list.iter_mut().find(|t| t.id == id_for_run) {
-                                item.status = DownloadStatus::Downloading;
+                                item.status = DownloadStatus::FetchingMetadata;
+                                item.progress.phase = Some("Fetching stream info...".to_string());
                             }
                         }
                         mgr.download(&req, progress_tx, cancel_rx).await
@@ -361,14 +399,24 @@ impl PlayerContext {
                         Ok(path) => {
                             item.status = DownloadStatus::Completed;
                             item.progress.percent = 100.0;
+                            item.progress.phase = Some("Completed".to_string());
+                            item.progress.speed_bytes_per_sec = None;
+                            item.progress.eta_secs = Some(0);
+                            if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+                                if !name.trim().is_empty() {
+                                    item.title = name.to_string();
+                                }
+                            }
                             item.output_path = Some(path);
                             item.error = None;
                         }
                         Err(blitzplay_dl::DownloaderError::Cancelled) => {
                             item.status = DownloadStatus::Cancelled;
+                            item.progress.phase = Some("Cancelled".to_string());
                         }
                         Err(err) => {
                             item.status = DownloadStatus::Failed;
+                            item.progress.phase = Some("Failed".to_string());
                             item.error = Some(err.to_string());
                             err_sig.set(Some(err.to_string()));
                         }

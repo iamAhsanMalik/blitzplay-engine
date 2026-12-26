@@ -348,6 +348,8 @@ impl PlayerContext {
                                 item.status = DownloadStatus::PostProcessing;
                             } else if lower.contains("fetching") {
                                 item.status = DownloadStatus::FetchingMetadata;
+                            } else if lower.contains("completed") {
+                                item.status = DownloadStatus::Completed;
                             } else {
                                 item.status = DownloadStatus::Downloading;
                             }
@@ -357,7 +359,9 @@ impl PlayerContext {
                         }
                         if !is_phase_only {
                             item.progress.percent = prog.percent;
-                            item.progress.downloaded_bytes = prog.downloaded_bytes;
+                            if prog.downloaded_bytes > 0 {
+                                item.progress.downloaded_bytes = prog.downloaded_bytes;
+                            }
                             if prog.total_bytes.is_some() {
                                 item.progress.total_bytes = prog.total_bytes;
                             }
@@ -397,6 +401,18 @@ impl PlayerContext {
                 if let Some(item) = list.iter_mut().find(|t| t.id == id_for_run) {
                     match run_res {
                         Ok(path) => {
+                            let disk_size = std::fs::metadata(&path)
+                                .ok()
+                                .map(|m| m.len())
+                                .filter(|&n| n > 0);
+                            if let Some(bytes) = disk_size {
+                                item.progress.downloaded_bytes = bytes;
+                                item.progress.total_bytes = Some(bytes);
+                            } else if let Some(total) = item.progress.total_bytes {
+                                if item.progress.downloaded_bytes == 0 {
+                                    item.progress.downloaded_bytes = total;
+                                }
+                            }
                             item.status = DownloadStatus::Completed;
                             item.progress.percent = 100.0;
                             item.progress.phase = Some("Completed".to_string());

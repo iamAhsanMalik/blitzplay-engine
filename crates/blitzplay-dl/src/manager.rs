@@ -1,5 +1,6 @@
 use crate::parser::{
-    parse_metadata_json, parse_progress_line, parse_status_line, PROGRESS_TEMPLATE_ARG,
+    parse_destination_path, parse_metadata_json, parse_progress_line, parse_status_line,
+    PROGRESS_TEMPLATE_ARG,
 };
 use crate::provision::{resolve_ffmpeg_binary, resolve_ytdlp_binary};
 use crate::types::{
@@ -183,7 +184,11 @@ impl DownloadManager {
         let stderr_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             let mut buf = String::new();
+            let mut stderr_dest: Option<PathBuf> = None;
             while let Ok(Some(line)) = reader.next_line().await {
+                if let Some(dest) = parse_destination_path(&line) {
+                    stderr_dest = Some(PathBuf::from(dest));
+                }
                 if let Some(progress) = parse_progress_line(&line) {
                     let _ = stderr_tx.send(progress).await;
                     continue;
@@ -203,11 +208,12 @@ impl DownloadManager {
                 }
                 buf.push_str(&line);
             }
-            buf
+            (buf, stderr_dest)
         });
 
         let mut lines = BufReader::new(stdout).lines();
         let mut final_path: Option<PathBuf> = None;
+        let mut stdout_dest: Option<PathBuf> = None;
 
         loop {
             tokio::select! {
@@ -220,6 +226,9 @@ impl DownloadManager {
                 line_res = lines.next_line() => {
                     match line_res? {
                         Some(line) => {
+                            if let Some(dest) = parse_destination_path(&line) {
+                                stdout_dest = Some(PathBuf::from(dest));
+                            }
                             if let Some(progress) = parse_progress_line(&line) {
                                 let _ = progress_tx.send(progress).await;
                             } else if let Some((phase, title, is_post)) = parse_status_line(&line) {
@@ -245,7 +254,7 @@ impl DownloadManager {
         }
 
         let status = child.wait().await?;
-        let stderr_text = stderr_task.await.unwrap_or_default();
+        let (stderr_text, stderr_dest) = stderr_task.await.unwrap_or_default();
         if !status.success() {
             return Err(DownloaderError::ProcessFailed {
                 code: status.code(),
@@ -253,9 +262,33 @@ impl DownloadManager {
             });
         }
 
-        final_path.ok_or_else(|| {
+        let resolved_path = final_path.or(stdout_dest).or(stderr_dest).ok_or_else(|| {
             DownloaderError::Parse("yt-dlp succeeded but did not print final filepath".into())
-        })
+        })?;
+
+        // Emit authoritative final file size from disk so completed downloads never display 0 KB.
+        if let Ok(meta) = tokio::fs::metadata(&resolved_path).await {
+            let file_bytes = meta.len();
+            if file_bytes > 0 {
+                let title = resolved_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToString::to_string);
+                let _ = progress_tx
+                    .send(DownloadProgress {
+                        percent: 100.0,
+                        downloaded_bytes: file_bytes,
+                        total_bytes: Some(file_bytes),
+                        speed_bytes_per_sec: None,
+                        eta_secs: Some(0),
+                        phase: Some("Completed".to_string()),
+                        title,
+                    })
+                    .await;
+            }
+        }
+
+        Ok(resolved_path)
     }
 
     /// Runs `yt-dlp -U` to self-update a standalone managed binary.

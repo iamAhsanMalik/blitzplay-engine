@@ -35,36 +35,166 @@ fn title_from_filename(raw: &str) -> Option<String> {
     }
 }
 
-/// Parses a single stdout/stderr line emitted via [`PROGRESS_TEMPLATE_ARG`].
-pub fn parse_progress_line(line: &str) -> Option<DownloadProgress> {
-    let trimmed = line.trim();
-    let idx = trimmed.find(PROGRESS_JSON_PREFIX)?;
-    let payload = trimmed[idx + PROGRESS_JSON_PREFIX.len()..].trim();
-    let raw: RawProgressJson = serde_json::from_str(payload).ok()?;
-    let downloaded = raw.downloaded_bytes.unwrap_or(0);
-    let total = raw.total_bytes.or(raw.total_bytes_estimate);
-    let percent = match total {
-        Some(t) if t > 0 => ((downloaded as f64 / t as f64) * 100.0).clamp(0.0, 100.0),
-        _ if raw.status.as_deref() == Some("finished") => 100.0,
-        _ => 0.0,
+fn parse_human_size_bytes(token: &str) -> Option<u64> {
+    let clean = token.trim().trim_start_matches('~');
+    if clean.is_empty() {
+        return None;
+    }
+    let split_idx = clean
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(clean.len());
+    let num: f64 = clean[..split_idx].parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    let unit = clean[split_idx..].trim().to_ascii_lowercase();
+    let mult = match unit.as_str() {
+        "" | "b" => 1.0,
+        "kib" => 1024.0,
+        "kb" => 1_000.0,
+        "mib" => 1024.0 * 1024.0,
+        "mb" => 1_000_000.0,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        "gb" => 1_000_000_000.0,
+        "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "tb" => 1_000_000_000_000.0,
+        _ => return None,
     };
-    let phase = match raw.status.as_deref() {
-        Some("finished") => Some("Finalizing stream...".to_string()),
-        _ => Some("Downloading (16 threads)".to_string()),
-    };
-    let title = raw.filename.as_deref().and_then(title_from_filename);
+    Some((num * mult).round() as u64)
+}
+
+fn parse_eta_token(token: &str) -> Option<u64> {
+    let parts: Vec<&str> = token.trim().split(':').collect();
+    match parts.as_slice() {
+        [m, s] => Some(m.parse::<u64>().ok()? * 60 + s.parse::<u64>().ok()?),
+        [h, m, s] => Some(
+            h.parse::<u64>().ok()? * 3600 + m.parse::<u64>().ok()? * 60 + s.parse::<u64>().ok()?,
+        ),
+        _ => None,
+    }
+}
+
+/// Parses standard yt-dlp `[download]  45.2% of 123.45MiB at  12.34MiB/s ETA 00:10`
+/// or `[download] 100% of 123.45MiB in 00:10` lines as a fallback when JSON progress isn't emitted.
+fn parse_standard_download_line(trimmed: &str) -> Option<DownloadProgress> {
+    let rest = trimmed.strip_prefix("[download]")?.trim();
+    let pct_end = rest.find('%')?;
+    let pct: f64 = rest[..pct_end].trim().parse().ok()?;
+    if !pct.is_finite() {
+        return None;
+    }
+    let percent = pct.clamp(0.0, 100.0);
+    let after_pct = rest[pct_end + 1..].trim();
+    let tokens: Vec<&str> = after_pct.split_whitespace().collect();
+
+    let mut total_bytes = None;
+    let mut speed_bytes_per_sec = None;
+    let mut eta_secs = None;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            "of" => {
+                if let Some(tok) = tokens.get(i + 1) {
+                    total_bytes = parse_human_size_bytes(tok);
+                }
+            }
+            "at" => {
+                if let Some(tok) = tokens.get(i + 1) {
+                    if let Some(rate_tok) = tok.strip_suffix("/s") {
+                        speed_bytes_per_sec = parse_human_size_bytes(rate_tok).map(|b| b as f64);
+                    }
+                }
+            }
+            "ETA" => {
+                if let Some(tok) = tokens.get(i + 1) {
+                    eta_secs = parse_eta_token(tok);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let downloaded_bytes = total_bytes
+        .map(|t| ((t as f64) * (percent / 100.0)).round() as u64)
+        .unwrap_or(0);
+
     Some(DownloadProgress {
         percent,
-        downloaded_bytes: downloaded,
-        total_bytes: total,
-        speed_bytes_per_sec: raw.speed.filter(|s| s.is_finite() && *s >= 0.0),
-        eta_secs: raw
-            .eta
-            .filter(|e| e.is_finite() && *e >= 0.0)
-            .map(|e| e.round() as u64),
-        phase,
-        title,
+        downloaded_bytes,
+        total_bytes,
+        speed_bytes_per_sec,
+        eta_secs,
+        phase: Some(if percent >= 100.0 {
+            "Finalizing stream...".to_string()
+        } else {
+            "Downloading (16 threads)".to_string()
+        }),
+        title: None,
     })
+}
+
+/// Parses a single stdout/stderr line emitted via [`PROGRESS_TEMPLATE_ARG`] or standard `[download]`.
+pub fn parse_progress_line(line: &str) -> Option<DownloadProgress> {
+    let trimmed = line.trim();
+    if let Some(idx) = trimmed.find(PROGRESS_JSON_PREFIX) {
+        let payload = trimmed[idx + PROGRESS_JSON_PREFIX.len()..].trim();
+        let raw: RawProgressJson = serde_json::from_str(payload).ok()?;
+        let total = raw.total_bytes.or(raw.total_bytes_estimate);
+        let mut downloaded = raw.downloaded_bytes.unwrap_or(0);
+        if downloaded == 0 && raw.status.as_deref() == Some("finished") {
+            if let Some(t) = total {
+                downloaded = t;
+            }
+        }
+        let percent = match total {
+            Some(t) if t > 0 => ((downloaded as f64 / t as f64) * 100.0).clamp(0.0, 100.0),
+            _ if raw.status.as_deref() == Some("finished") => 100.0,
+            _ => 0.0,
+        };
+        let phase = match raw.status.as_deref() {
+            Some("finished") => Some("Finalizing stream...".to_string()),
+            _ => Some("Downloading (16 threads)".to_string()),
+        };
+        let title = raw.filename.as_deref().and_then(title_from_filename);
+        return Some(DownloadProgress {
+            percent,
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            speed_bytes_per_sec: raw.speed.filter(|s| s.is_finite() && *s >= 0.0),
+            eta_secs: raw
+                .eta
+                .filter(|e| e.is_finite() && *e >= 0.0)
+                .map(|e| e.round() as u64),
+            phase,
+            title,
+        });
+    }
+
+    parse_standard_download_line(trimmed)
+}
+
+/// Extracts a destination file path from `[download] Destination: <path>` or
+/// `[download] <path> has already been downloaded`.
+pub fn parse_destination_path(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("[download] Destination:") {
+        let p = rest.trim();
+        if !p.is_empty() {
+            return Some(p.to_string());
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("[download]") {
+        let rest = rest.trim();
+        if let Some(path_part) = rest.strip_suffix("has already been downloaded") {
+            let p = path_part.trim();
+            if !p.is_empty() {
+                return Some(p.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Parses non-JSON yt-dlp status lines (playlist progress, merging, extracting, destination title).
@@ -79,6 +209,13 @@ pub fn parse_status_line(line: &str) -> Option<(Option<String>, Option<String>, 
     if let Some(rest) = trimmed.strip_prefix("[download] Destination:") {
         let title = title_from_filename(rest);
         return Some((Some("Downloading (16 threads)".to_string()), title, false));
+    }
+    if let Some(rest) = trimmed.strip_prefix("[download]") {
+        let rest = rest.trim();
+        if let Some(path_part) = rest.strip_suffix("has already been downloaded") {
+            let title = title_from_filename(path_part);
+            return Some((Some("Already downloaded".to_string()), title, true));
+        }
     }
     if trimmed.starts_with("[Merger]") {
         return Some((Some("Merging video & audio...".to_string()), None, true));
@@ -183,4 +320,33 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> DownloaderResult<()> {
         return Err(DownloaderError::ChecksumMismatch { expected, actual });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_download_progress_line_with_bytes() {
+        let line = "[download]  45.2% of 100.00MiB at  12.50MiB/s ETA 00:08";
+        let prog = parse_progress_line(line).expect("should parse standard download progress");
+        assert!((prog.percent - 45.2).abs() < 0.01);
+        assert_eq!(prog.total_bytes, Some(104_857_600));
+        assert!(prog.downloaded_bytes > 47_000_000);
+        assert_eq!(prog.eta_secs, Some(8));
+        assert!(prog.speed_bytes_per_sec.unwrap_or(0.0) > 13_000_000.0);
+    }
+
+    #[test]
+    fn parses_already_downloaded_status_and_path() {
+        let line = "[download] /tmp/Video [abc].mkv has already been downloaded";
+        assert_eq!(
+            parse_destination_path(line).as_deref(),
+            Some("/tmp/Video [abc].mkv")
+        );
+        let (phase, title, is_post) = parse_status_line(line).expect("should parse status");
+        assert_eq!(phase.as_deref(), Some("Already downloaded"));
+        assert_eq!(title.as_deref(), Some("Video [abc]"));
+        assert!(is_post);
+    }
 }

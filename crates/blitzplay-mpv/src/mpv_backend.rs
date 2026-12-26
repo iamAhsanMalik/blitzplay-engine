@@ -10,7 +10,7 @@ use blitzplay_core::{
 };
 use libmpv2::{
     events::{Event, PropertyData},
-    Format, Mpv,
+    mpv_end_file_reason, Format, Mpv,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,6 +99,8 @@ pub struct MpvBackend {
     mpv: Arc<Mpv>,
     state: PlaybackState,
     frame_buffer: SharedFrameBuffer,
+    pending_audio_url: Option<String>,
+    pending_seek_secs: Option<f64>,
 }
 
 impl MpvBackend {
@@ -123,6 +125,18 @@ impl MpvBackend {
             let _ = init.set_option("ao", "coreaudio,avfoundation,sdl");
             #[cfg(all(unix, not(target_os = "macos")))]
             let _ = init.set_option("ao", "pipewire,pulse,alsa,sdl");
+
+            // Network resilience for YouTube / HTTPS direct streams on bundled libmpv builds.
+            let _ = init.set_option("tls-verify", "no");
+            let _ = init.set_option("force-seekable", "yes");
+            let _ = init.set_option(
+                "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+            );
+            let _ = init.set_option(
+                "user-agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            );
 
             // Ultra-fast seeking & high-bitrate 4K/400Mbps HEVC + network stream tuning.
             let _ = init.set_option("keep-open", "yes");
@@ -227,6 +241,8 @@ impl MpvBackend {
             mpv,
             state: PlaybackState::default(),
             frame_buffer,
+            pending_audio_url: None,
+            pending_seek_secs: None,
         })
     }
 
@@ -275,17 +291,18 @@ impl PlaybackBackend for MpvBackend {
             return Err(EngineError::InvalidSource("empty media source".into()));
         }
 
-        // Split adaptive YouTube DASH video+audio EDL URIs into `audio-files` + `loadfile`
-        // so libmpv plays synced audio reliably on every platform.
+        // Split adaptive YouTube DASH video+audio EDL URIs and attach the external
+        // audio stream via `audio-add` upon `Event::FileLoaded` (never via `audio-files`,
+        // which is a path-list property that splits URLs on `:` and `;`).
+        self.pending_audio_url = None;
+        self.pending_seek_secs = None;
+        let _ = self.mpv.set_property("aid", "auto");
         if let Some((video_url, audio_url)) = split_edl_av_uri(&uri) {
-            let _ = self.mpv.set_property("audio-files", audio_url.as_str());
-            let _ = self.mpv.set_property("aid", "auto");
+            self.pending_audio_url = Some(audio_url);
             self.mpv
                 .command("loadfile", &[video_url.as_str(), "replace"])
                 .map_err(map_mpv_err)?;
         } else {
-            let _ = self.mpv.set_property("audio-files", "");
-            let _ = self.mpv.set_property("aid", "auto");
             self.mpv
                 .command("loadfile", &[uri.as_str(), "replace"])
                 .map_err(map_mpv_err)?;
@@ -293,6 +310,8 @@ impl PlaybackBackend for MpvBackend {
 
         self.state.source = Some(source);
         self.state.status = PlaybackStatus::Loading;
+        self.state.position_secs = 0.0;
+        self.state.duration_secs = 0.0;
         Ok(())
     }
 
@@ -317,7 +336,8 @@ impl PlaybackBackend for MpvBackend {
     }
 
     fn stop(&mut self) -> EngineResult<()> {
-        let _ = self.mpv.set_property("audio-files", "");
+        self.pending_audio_url = None;
+        self.pending_seek_secs = None;
         self.mpv.command("stop", &[]).map_err(map_mpv_err)?;
         self.frame_buffer.clear();
         self.state.status = PlaybackStatus::Idle;
@@ -332,12 +352,24 @@ impl PlaybackBackend for MpvBackend {
                 reason: "must be finite".into(),
             });
         }
+        if self.state.duration_secs <= 0.5 {
+            if let Ok(dur) = self.mpv.get_property::<f64>("duration") {
+                if dur.is_finite() && dur > 0.5 {
+                    self.state.duration_secs = dur;
+                }
+            }
+        }
         let clamped = if self.state.duration_secs > 0.5 {
-            seconds.clamp(0.0, (self.state.duration_secs - 0.1).max(0.0))
+            seconds.clamp(0.0, (self.state.duration_secs - 0.25).max(0.0))
         } else {
             seconds.max(0.0)
         };
         if self.state.source.is_none() || self.state.status == PlaybackStatus::Idle {
+            self.state.position_secs = clamped;
+            return Ok(());
+        }
+        if self.state.status == PlaybackStatus::Loading {
+            self.pending_seek_secs = Some(clamped);
             self.state.position_secs = clamped;
             return Ok(());
         }
@@ -347,13 +379,15 @@ impl PlaybackBackend for MpvBackend {
             .command("seek", &[target.as_str(), "absolute+keyframes"])
         {
             Ok(()) => {
+                self.pending_seek_secs = None;
                 self.state.position_secs = clamped;
                 Ok(())
             }
             Err(libmpv2::Error::Raw(-9)) => {
                 // MPV_ERROR_COMMAND (-9) happens transiently when seeking while a stream
-                // is still opening, unseekable, or rapidly scrubbed. Fall back to setting
-                // `time-pos` directly without surfacing a fatal error banner.
+                // is still opening, unseekable, or rapidly scrubbed. Queue the seek for
+                // FileLoaded and fall back to setting `time-pos` without surfacing an error.
+                self.pending_seek_secs = Some(clamped);
                 let _ = self.mpv.set_property("time-pos", clamped);
                 self.state.position_secs = clamped;
                 Ok(())
@@ -497,9 +531,54 @@ impl PlaybackBackend for MpvBackend {
         let mut out = Vec::new();
         while let Some(ev) = self.mpv.wait_event(0.0) {
             match ev {
-                Ok(Event::EndFile(_)) => {
-                    self.state.status = PlaybackStatus::Ended;
-                    out.push(PlayerEvent::EndOfFile);
+                Ok(Event::FileLoaded) => {
+                    if let Some(audio_url) = self.pending_audio_url.take() {
+                        let _ = self
+                            .mpv
+                            .command("audio-add", &[audio_url.as_str(), "select"]);
+                        let _ = self.mpv.set_property("aid", "auto");
+                    }
+                    if let Ok(dur) = self.mpv.get_property::<f64>("duration") {
+                        if dur.is_finite() && dur > 0.0 {
+                            self.state.duration_secs = dur;
+                            out.push(PlayerEvent::PositionUpdated {
+                                position_secs: self.state.position_secs,
+                                duration_secs: dur,
+                            });
+                        }
+                    }
+                    if let Some(seek_to) = self.pending_seek_secs.take() {
+                        let safe_seek = if self.state.duration_secs > 0.5 {
+                            seek_to.clamp(0.0, (self.state.duration_secs - 0.25).max(0.0))
+                        } else {
+                            seek_to.max(0.0)
+                        };
+                        let target = format!("{safe_seek:.3}");
+                        let _ = self
+                            .mpv
+                            .command("seek", &[target.as_str(), "absolute+keyframes"]);
+                        self.state.position_secs = safe_seek;
+                    }
+                    let paused = self.mpv.get_property::<bool>("pause").unwrap_or(false);
+                    let status = if paused {
+                        PlaybackStatus::Paused
+                    } else {
+                        PlaybackStatus::Playing
+                    };
+                    self.state.status = status;
+                    out.push(PlayerEvent::StatusChanged(status));
+                }
+                Ok(Event::EndFile(reason)) => {
+                    if reason == mpv_end_file_reason::Eof {
+                        self.state.status = PlaybackStatus::Ended;
+                        out.push(PlayerEvent::EndOfFile);
+                    } else if reason == mpv_end_file_reason::Error {
+                        self.pending_audio_url = None;
+                        self.state.status = PlaybackStatus::Idle;
+                        out.push(PlayerEvent::Error(
+                            "Stream failed to open or ended unexpectedly".into(),
+                        ));
+                    }
                 }
                 Ok(Event::PropertyChange {
                     reply_userdata,
@@ -573,5 +652,20 @@ impl PlaybackBackend for MpvBackend {
 
     fn state(&self) -> PlaybackState {
         self.state.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_length_prefixed_youtube_edl_into_video_and_audio_urls() {
+        let v = "https://rr1---sn.googlevideo.com/videoplayback?id=1&mime=video%2Fmp4;foo=bar";
+        let a = "https://rr1---sn.googlevideo.com/videoplayback?id=1&mime=audio%2Fwebm;baz=1";
+        let edl = format!("edl://%{}%{};!new_stream;%{}%{}", v.len(), v, a.len(), a);
+        let (out_v, out_a) = split_edl_av_uri(&edl).expect("should split EDL URI");
+        assert_eq!(out_v, v);
+        assert_eq!(out_a, a);
     }
 }

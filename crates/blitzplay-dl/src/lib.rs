@@ -6,17 +6,21 @@ pub mod provision;
 pub mod types;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use manager::DownloadManager;
+pub use manager::{DownloadManager, YOUTUBE_FALLBACK_EXTRACTOR_ARGS};
 pub use parser::{
     parse_metadata_json, parse_progress_line, parse_sha256_manifest, verify_sha256,
     PROGRESS_JSON_PREFIX, PROGRESS_TEMPLATE_ARG,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "auto-provision"))]
-pub use provision::{ensure_ytdlp_binary, ensure_ytdlp_binary_from};
+pub use provision::{
+    ensure_js_runtime, ensure_managed_quickjs_binary, ensure_ytdlp_binary, ensure_ytdlp_binary_from,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use provision::{
-    latest_release_download_url, managed_binary_path, platform_asset_name, resolve_ffmpeg_binary,
-    resolve_ytdlp_binary, write_verified_binary_atomically, LATEST_SHA256SUMS_URL, YTDLP_BIN_ENV,
+    latest_quickjs_download_url, latest_release_download_url, managed_binary_path,
+    managed_quickjs_path, platform_asset_name, quickjs_platform_asset_name, resolve_ffmpeg_binary,
+    resolve_js_runtimes, resolve_ytdlp_binary, write_verified_binary_atomically,
+    ytdlp_js_runtime_args, JsRuntime, LATEST_SHA256SUMS_URL, YTDLP_BIN_ENV,
 };
 pub use types::{
     DownloadProgress, DownloadQuality, DownloadRequest, DownloadStatus, DownloadTask,
@@ -80,6 +84,108 @@ mod tests {
             "0000000000000000000000000000000000000000000000000000000000000000"
         )
         .is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resolves_sibling_js_runtimes_and_formats_cli_args() {
+        let dir = std::env::temp_dir().join(format!("blitzplay-jsrt-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let fake_ytdlp = dir.join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+        let fake_qjs = dir.join(if cfg!(windows) { "qjs.exe" } else { "qjs" });
+        std::fs::write(&fake_ytdlp, b"stub").unwrap();
+        std::fs::write(&fake_qjs, b"stub").unwrap();
+
+        let runtimes = resolve_js_runtimes(Some(&fake_ytdlp));
+        assert!(
+            runtimes
+                .iter()
+                .any(|rt| rt.kind == "quickjs" && rt.path == fake_qjs),
+            "should detect sibling qjs runtime"
+        );
+
+        let args = ytdlp_js_runtime_args(Some(&fake_ytdlp));
+        let expected_spec = format!("quickjs:{}", fake_qjs.display());
+        assert!(args.windows(2).any(|w| w[0] == "--js-runtimes" && w[1] == expected_spec));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_retries_on_youtube_403_with_fallback_client() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("blitzplay-dl-403-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fake_ytdlp = dir.join("yt-dlp");
+        let fake_ffmpeg = dir.join("ffmpeg");
+        let out_file = dir.join("test_video.mp4");
+        let args_log = dir.join("invocations.log");
+
+        std::fs::write(&fake_ffmpeg, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{}"
+case "$*" in
+  *"--extractor-args"*"web_safari"*)
+    printf "0123456789abcdef" > "{}"
+    echo "{}"
+    exit 0
+    ;;
+  *)
+    echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2
+    exit 1
+    ;;
+esac
+"#,
+            args_log.display(),
+            out_file.display(),
+            out_file.display()
+        );
+        std::fs::write(&fake_ytdlp, script).unwrap();
+        std::fs::set_permissions(&fake_ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = DownloadManager::with_binaries(fake_ytdlp, Some(fake_ffmpeg));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+        let req = DownloadRequest {
+            url: "https://www.youtube.com/watch?v=6sFDRgY88bQ".to_string(),
+            output_dir: dir.clone(),
+            quality: DownloadQuality::P2160,
+            embed_subtitles: false,
+            embed_thumbnail: false,
+            subtitle_langs: None,
+            allow_playlist: false,
+        };
+
+        let result = mgr
+            .download(&req, tx, cancel_rx)
+            .await
+            .expect("retry with fallback client should succeed");
+        assert_eq!(result, out_file);
+
+        let log = std::fs::read_to_string(&args_log).unwrap();
+        let invocations: Vec<&str> = log.lines().collect();
+        assert_eq!(invocations.len(), 2, "expected initial attempt + 1 fallback retry");
+        assert!(invocations[1].contains("--no-cache-dir"));
+        assert!(invocations[1].contains("youtube:player_client=web_safari,web_embedded,default"));
+
+        let mut saw_completed_size = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.downloaded_bytes == 16 && ev.total_bytes == Some(16) {
+                saw_completed_size = true;
+            }
+        }
+        assert!(saw_completed_size, "should emit non-zero final file size after retry");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

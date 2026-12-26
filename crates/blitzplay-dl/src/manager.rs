@@ -2,7 +2,7 @@ use crate::parser::{
     parse_destination_path, parse_metadata_json, parse_progress_line, parse_status_line,
     PROGRESS_TEMPLATE_ARG,
 };
-use crate::provision::{resolve_ffmpeg_binary, resolve_ytdlp_binary};
+use crate::provision::{resolve_ffmpeg_binary, resolve_ytdlp_binary, ytdlp_js_runtime_args};
 use crate::types::{
     DownloadProgress, DownloadRequest, DownloaderError, DownloaderResult, RemoteMediaMetadata,
 };
@@ -15,6 +15,11 @@ use tokio::sync::{mpsc, watch};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Fallback YouTube extractor client chain used when default extraction hits HTTP 403 / SABR
+/// or lacks a working JS runtime on the host.
+pub const YOUTUBE_FALLBACK_EXTRACTOR_ARGS: &str =
+    "youtube:player_client=web_safari,web_embedded,default";
+
 fn configure_command(binary: &Path) -> Command {
     let mut cmd = Command::new(binary);
     cmd.kill_on_drop(true);
@@ -25,8 +30,33 @@ fn configure_command(binary: &Path) -> Command {
     cmd
 }
 
+pub(crate) fn is_youtube_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("youtube.com") || lower.contains("youtu.be")
+}
+
+pub(crate) fn is_unsupported_js_runtimes_flag(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such option") && lower.contains("--js-runtimes")
+}
+
+pub(crate) fn is_retryable_youtube_403_or_ejs(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("http error 403")
+        || lower.contains("403: forbidden")
+        || lower.contains("no supported javascript runtime")
+        || lower.contains("forcing sabr")
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct InvocationOptions {
+    include_js_runtimes: bool,
+    no_cache_dir: bool,
+    youtube_fallback_client: bool,
+}
+
 /// Thin, async `yt-dlp` process manager with cancellation, playlist support,
-/// 16-thread concurrent fragments, and real-time progress events.
+/// 16-thread concurrent fragments, EJS JS runtime detection, and real-time progress events.
 #[derive(Clone, Debug)]
 pub struct DownloadManager {
     ytdlp_path: PathBuf,
@@ -59,11 +89,75 @@ impl DownloadManager {
         self.ffmpeg_path.is_some()
     }
 
+    fn apply_runtime_and_fallback_args(&self, cmd: &mut Command, url: &str, opts: InvocationOptions) {
+        if opts.include_js_runtimes {
+            for arg in ytdlp_js_runtime_args(Some(&self.ytdlp_path)) {
+                cmd.arg(arg);
+            }
+        }
+        if opts.no_cache_dir {
+            cmd.arg("--no-cache-dir");
+        }
+        if opts.youtube_fallback_client && is_youtube_url(url) {
+            cmd.arg("--extractor-args")
+                .arg(YOUTUBE_FALLBACK_EXTRACTOR_ARGS);
+        }
+    }
+
     /// Fetches full video or flat playlist metadata via `yt-dlp --dump-single-json`.
     pub async fn fetch_metadata(
         &self,
         url: &str,
         flat_playlist: bool,
+    ) -> DownloaderResult<RemoteMediaMetadata> {
+        let primary = InvocationOptions {
+            include_js_runtimes: true,
+            no_cache_dir: false,
+            youtube_fallback_client: false,
+        };
+        match self
+            .run_fetch_metadata_once(url, flat_playlist, primary)
+            .await
+        {
+            Ok(meta) => Ok(meta),
+            Err(DownloaderError::ProcessFailed { ref stderr, .. })
+                if is_unsupported_js_runtimes_flag(stderr) =>
+            {
+                let fallback = InvocationOptions {
+                    include_js_runtimes: false,
+                    no_cache_dir: false,
+                    youtube_fallback_client: false,
+                };
+                self.run_fetch_metadata_once(url, flat_playlist, fallback)
+                    .await
+            }
+            Err(DownloaderError::ProcessFailed { ref stderr, .. })
+                if is_youtube_url(url) && is_retryable_youtube_403_or_ejs(stderr) =>
+            {
+                #[cfg(feature = "auto-provision")]
+                if stderr
+                    .to_ascii_lowercase()
+                    .contains("no supported javascript runtime")
+                {
+                    let _ = crate::provision::ensure_managed_quickjs_binary().await;
+                }
+                let fallback = InvocationOptions {
+                    include_js_runtimes: true,
+                    no_cache_dir: true,
+                    youtube_fallback_client: true,
+                };
+                self.run_fetch_metadata_once(url, flat_playlist, fallback)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn run_fetch_metadata_once(
+        &self,
+        url: &str,
+        flat_playlist: bool,
+        opts: InvocationOptions,
     ) -> DownloaderResult<RemoteMediaMetadata> {
         let mut cmd = configure_command(&self.ytdlp_path);
         cmd.arg("--dump-single-json").arg("--no-warnings");
@@ -72,6 +166,7 @@ impl DownloadManager {
         } else {
             cmd.arg("--no-playlist");
         }
+        self.apply_runtime_and_fallback_args(&mut cmd, url, opts);
         cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let output = cmd.output().await?;
@@ -88,12 +183,16 @@ impl DownloadManager {
     /// Runs a high-speed multi-threaded download with live [`DownloadProgress`] updates
     /// and cooperative cancellation.
     ///
+    /// Automatically passes detected JS runtimes (`--js-runtimes`) for YouTube EJS
+    /// extraction and retries once with a fresh cache + fallback YouTube client on
+    /// HTTP 403 / EJS errors.
+    ///
     /// Returns the exact final path reported by `yt-dlp --print after_move:filepath`.
     pub async fn download(
         &self,
         request: &DownloadRequest,
         progress_tx: mpsc::Sender<DownloadProgress>,
-        mut cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> DownloaderResult<PathBuf> {
         if (request.quality.requires_ffmpeg() || request.embed_subtitles || request.embed_thumbnail)
             && !self.has_ffmpeg()
@@ -105,6 +204,65 @@ impl DownloadManager {
 
         tokio::fs::create_dir_all(&request.output_dir).await?;
 
+        let primary = InvocationOptions {
+            include_js_runtimes: true,
+            no_cache_dir: false,
+            youtube_fallback_client: false,
+        };
+
+        match self
+            .run_download_once(request, progress_tx.clone(), cancel_rx.clone(), primary)
+            .await
+        {
+            Ok(path) => Ok(path),
+            Err(DownloaderError::ProcessFailed { ref stderr, .. })
+                if is_unsupported_js_runtimes_flag(stderr) =>
+            {
+                let fallback = InvocationOptions {
+                    include_js_runtimes: false,
+                    no_cache_dir: false,
+                    youtube_fallback_client: false,
+                };
+                self.run_download_once(request, progress_tx, cancel_rx, fallback)
+                    .await
+            }
+            Err(DownloaderError::ProcessFailed { ref stderr, .. })
+                if is_youtube_url(&request.url) && is_retryable_youtube_403_or_ejs(stderr) =>
+            {
+                let _ = progress_tx
+                    .send(DownloadProgress {
+                        phase: Some("Retrying YouTube download with JS/fallback client...".into()),
+                        ..DownloadProgress::default()
+                    })
+                    .await;
+
+                #[cfg(feature = "auto-provision")]
+                if stderr
+                    .to_ascii_lowercase()
+                    .contains("no supported javascript runtime")
+                {
+                    let _ = crate::provision::ensure_managed_quickjs_binary().await;
+                }
+
+                let fallback = InvocationOptions {
+                    include_js_runtimes: true,
+                    no_cache_dir: true,
+                    youtube_fallback_client: true,
+                };
+                self.run_download_once(request, progress_tx, cancel_rx, fallback)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn run_download_once(
+        &self,
+        request: &DownloadRequest,
+        progress_tx: mpsc::Sender<DownloadProgress>,
+        mut cancel_rx: watch::Receiver<bool>,
+        opts: InvocationOptions,
+    ) -> DownloaderResult<PathBuf> {
         let _ = progress_tx
             .send(DownloadProgress {
                 phase: Some("Fetching stream info...".to_string()),
@@ -151,6 +309,8 @@ impl DownloadManager {
                 cmd.arg("--ffmpeg-location").arg(dir);
             }
         }
+
+        self.apply_runtime_and_fallback_args(&mut cmd, &request.url, opts);
 
         for arg in request.quality.yt_dlp_args() {
             cmd.arg(arg);

@@ -494,6 +494,7 @@ async fn resolve_or_provision_manager(
     #[cfg(feature = "auto-provision")]
     {
         let bin = blitzplay_dl::ensure_ytdlp_binary().await?;
+        let _ = blitzplay_dl::ensure_js_runtime(Some(&bin)).await;
         let ffmpeg = blitzplay_dl::resolve_ffmpeg_binary(Some(&bin));
         Ok(blitzplay_dl::DownloadManager::with_binaries(bin, ffmpeg))
     }

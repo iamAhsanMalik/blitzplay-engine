@@ -7,6 +7,22 @@ use tokio::io::AsyncWriteExt;
 /// Environment variable override for an explicit `yt-dlp` binary path.
 pub const YTDLP_BIN_ENV: &str = "BLITZPLAY_YTDLP_BIN";
 
+/// A detected JavaScript runtime supported by `yt-dlp`'s EJS YouTube solver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsRuntime {
+    /// Runtime identifier accepted by `yt-dlp --js-runtimes` (`"deno"`, `"node"`, `"quickjs"`, `"bun"`).
+    pub kind: &'static str,
+    /// Full path to the runtime executable.
+    pub path: PathBuf,
+}
+
+impl JsRuntime {
+    /// Formats the `<kind>:<path>` argument value for `yt-dlp --js-runtimes`.
+    pub fn ytdlp_spec(&self) -> String {
+        format!("{}:{}", self.kind, self.path.display())
+    }
+}
+
 /// Official standalone `yt-dlp/yt-dlp` release asset filename for the current OS & CPU arch.
 pub fn platform_asset_name() -> &'static str {
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
@@ -47,6 +63,41 @@ pub fn latest_release_download_url() -> String {
 pub const LATEST_SHA256SUMS_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 
+/// Official standalone `quickjs-ng/quickjs` release asset filename (~2 MB) for the current platform.
+pub fn quickjs_platform_asset_name() -> Option<&'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        Some("qjs-windows-x86_64.exe")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some("qjs-darwin-arm64")
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+    {
+        Some("qjs-darwin-x86_64")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some("qjs-linux-aarch64")
+    }
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+    {
+        Some("qjs-linux-x86_64")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Official download URL for the latest standalone `quickjs-ng` binary on this platform.
+pub fn latest_quickjs_download_url() -> Option<String> {
+    quickjs_platform_asset_name().map(|asset| {
+        format!("https://github.com/quickjs-ng/quickjs/releases/latest/download/{asset}")
+    })
+}
+
 /// Default user-writable cache location for the managed `yt-dlp` binary.
 pub fn managed_binary_path() -> Option<PathBuf> {
     let base = dirs::cache_dir()?;
@@ -55,6 +106,13 @@ pub fn managed_binary_path() -> Option<PathBuf> {
             .join("bin")
             .join(platform_asset_name()),
     )
+}
+
+/// Default user-writable cache location for the managed `qjs` (QuickJS-NG) binary.
+pub fn managed_quickjs_path() -> Option<PathBuf> {
+    let base = dirs::cache_dir()?;
+    let name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
+    Some(base.join("blitzplay").join("bin").join(name))
 }
 
 /// Resolves `yt-dlp` in priority order:
@@ -100,6 +158,118 @@ pub fn resolve_ffmpeg_binary(ytdlp_path: Option<&Path>) -> Option<PathBuf> {
         }
     }
     find_on_path(bin_name)
+}
+
+/// Discovers installed JavaScript runtimes supported by `yt-dlp` EJS (`deno`, `node`, `quickjs`,
+/// `bun`), checking alongside `yt-dlp`, the managed BlitzPlay cache dir, `PATH`, and common
+/// OS-specific installation directories.
+pub fn resolve_js_runtimes(ytdlp_path: Option<&Path>) -> Vec<JsRuntime> {
+    let specs: &[(&str, &str)] = if cfg!(windows) {
+        &[
+            ("deno", "deno.exe"),
+            ("node", "node.exe"),
+            ("quickjs", "qjs.exe"),
+            ("bun", "bun.exe"),
+        ]
+    } else {
+        &[
+            ("deno", "deno"),
+            ("node", "node"),
+            ("quickjs", "qjs"),
+            ("bun", "bun"),
+        ]
+    };
+
+    let mut found = Vec::new();
+    let ytdlp_dir = ytdlp_path.and_then(Path::parent);
+    let managed_dir = managed_binary_path().and_then(|p| p.parent().map(Path::to_path_buf));
+
+    for &(kind, bin_name) in specs {
+        let mut candidate: Option<PathBuf> = None;
+
+        if let Some(dir) = ytdlp_dir {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                candidate = Some(sibling);
+            }
+        }
+        if candidate.is_none() {
+            if let Some(ref dir) = managed_dir {
+                let managed = dir.join(bin_name);
+                if managed.is_file() {
+                    candidate = Some(managed);
+                }
+            }
+        }
+        if candidate.is_none() {
+            candidate = find_on_path(bin_name);
+        }
+        if candidate.is_none() {
+            candidate = find_js_runtime_in_common_dirs(kind, bin_name);
+        }
+
+        if let Some(path) = candidate {
+            found.push(JsRuntime { kind, path });
+        }
+    }
+
+    found
+}
+
+/// Builds `--js-runtimes <kind>:<path>` CLI arguments for all detected JS runtimes.
+pub fn ytdlp_js_runtime_args(ytdlp_path: Option<&Path>) -> Vec<String> {
+    let mut args = Vec::new();
+    for rt in resolve_js_runtimes(ytdlp_path) {
+        args.push("--js-runtimes".to_string());
+        args.push(rt.ytdlp_spec());
+    }
+    args
+}
+
+fn find_js_runtime_in_common_dirs(kind: &str, bin_name: &str) -> Option<PathBuf> {
+    let mut dirs_to_check: Vec<PathBuf> = Vec::new();
+
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        match kind {
+            "deno" => dirs_to_check.push(home.join(".deno").join("bin")),
+            "bun" => dirs_to_check.push(home.join(".bun").join("bin")),
+            "node" => {
+                dirs_to_check.push(home.join(".volta").join("bin"));
+                dirs_to_check.push(home.join(".local").join("bin"));
+            }
+            "quickjs" => {
+                dirs_to_check.push(home.join(".local").join("bin"));
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if kind == "node" {
+            dirs_to_check.push(PathBuf::from(r"C:\Program Files\nodejs"));
+            if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                dirs_to_check.push(local_app.join("Programs").join("nodejs"));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        dirs_to_check.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs_to_check.push(PathBuf::from("/usr/local/bin"));
+    }
+
+    for dir in dirs_to_check {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Builds a unique sibling temp path in the same directory as `target_path` so
@@ -150,6 +320,101 @@ pub async fn write_verified_binary_atomically(
     .await;
 
     if let Err(err) = write_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
+
+    Ok(target_path.to_path_buf())
+}
+
+/// Ensures at least one JS runtime is available for `yt-dlp`'s YouTube EJS solver:
+/// returns an already-installed runtime if found, otherwise downloads the lightweight
+/// official `quickjs-ng` binary (~2 MB) into the managed BlitzPlay cache directory.
+#[cfg(feature = "auto-provision")]
+pub async fn ensure_js_runtime(ytdlp_path: Option<&Path>) -> DownloaderResult<JsRuntime> {
+    if let Some(existing) = resolve_js_runtimes(ytdlp_path).into_iter().next() {
+        return Ok(existing);
+    }
+    ensure_managed_quickjs_binary().await
+}
+
+/// Downloads the official `quickjs-ng` standalone binary (~2 MB) into [`managed_quickjs_path`]
+/// if not already present, and returns it as a [`JsRuntime`].
+#[cfg(feature = "auto-provision")]
+pub async fn ensure_managed_quickjs_binary() -> DownloaderResult<JsRuntime> {
+    let target_path = managed_quickjs_path().ok_or(DownloaderError::BinaryNotFound)?;
+    if target_path.is_file() {
+        return Ok(JsRuntime {
+            kind: "quickjs",
+            path: target_path,
+        });
+    }
+
+    let download_url =
+        latest_quickjs_download_url().ok_or(DownloaderError::BinaryNotFound)?;
+    download_binary_atomically(&download_url, &target_path).await?;
+    Ok(JsRuntime {
+        kind: "quickjs",
+        path: target_path,
+    })
+}
+
+#[cfg(feature = "auto-provision")]
+async fn download_binary_atomically(
+    download_url: &str,
+    target_path: &Path,
+) -> DownloaderResult<PathBuf> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("blitzplay-dl/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| DownloaderError::Http(e.to_string()))?;
+
+    if let Some(parent) = target_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let tmp_path = sibling_temp_path(target_path);
+    let stream_res: DownloaderResult<()> = async {
+        let mut resp = client
+            .get(download_url)
+            .send()
+            .await
+            .map_err(|e| DownloaderError::Http(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| DownloaderError::Http(e.to_string()))?;
+
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        let mut total_bytes: u64 = 0;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| DownloaderError::Http(e.to_string()))?
+        {
+            total_bytes += chunk.len() as u64;
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        drop(file);
+
+        if total_bytes < 64 * 1024 {
+            return Err(DownloaderError::Http(format!(
+                "downloaded binary too small ({total_bytes} bytes)"
+            )));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o755);
+            tokio::fs::set_permissions(&tmp_path, perms).await?;
+        }
+
+        tokio::fs::rename(&tmp_path, target_path).await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = stream_res {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(err);
     }

@@ -91,7 +91,11 @@ mod tests {
     fn resolves_sibling_js_runtimes_and_formats_cli_args() {
         let dir = std::env::temp_dir().join(format!("blitzplay-jsrt-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let fake_ytdlp = dir.join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+        let fake_ytdlp = dir.join(if cfg!(windows) {
+            "yt-dlp.exe"
+        } else {
+            "yt-dlp"
+        });
         let fake_qjs = dir.join(if cfg!(windows) { "qjs.exe" } else { "qjs" });
         std::fs::write(&fake_ytdlp, b"stub").unwrap();
         std::fs::write(&fake_qjs, b"stub").unwrap();
@@ -106,7 +110,9 @@ mod tests {
 
         let args = ytdlp_js_runtime_args(Some(&fake_ytdlp));
         let expected_spec = format!("quickjs:{}", fake_qjs.display());
-        assert!(args.windows(2).any(|w| w[0] == "--js-runtimes" && w[1] == expected_spec));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--js-runtimes" && w[1] == expected_spec));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -173,7 +179,11 @@ esac
 
         let log = std::fs::read_to_string(&args_log).unwrap();
         let invocations: Vec<&str> = log.lines().collect();
-        assert_eq!(invocations.len(), 2, "expected initial attempt + 1 fallback retry");
+        assert_eq!(
+            invocations.len(),
+            2,
+            "expected initial attempt + 1 fallback retry"
+        );
         assert!(invocations[1].contains("--no-cache-dir"));
         assert!(invocations[1].contains("youtube:player_client=web_safari,web_embedded,default"));
 
@@ -183,7 +193,10 @@ esac
                 saw_completed_size = true;
             }
         }
-        assert!(saw_completed_size, "should emit non-zero final file size after retry");
+        assert!(
+            saw_completed_size,
+            "should emit non-zero final file size after retry"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

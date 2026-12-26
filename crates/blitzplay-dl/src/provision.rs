@@ -134,7 +134,11 @@ pub fn resolve_ytdlp_binary() -> DownloaderResult<PathBuf> {
         }
     }
 
-    let default_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+    let default_name = if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
     if let Some(exe_dir) = current_exe_dir() {
         for name in [platform_asset_name(), default_name] {
             let bundled = exe_dir.join(name);
@@ -378,8 +382,7 @@ pub async fn ensure_managed_quickjs_binary() -> DownloaderResult<JsRuntime> {
         });
     }
 
-    let download_url =
-        latest_quickjs_download_url().ok_or(DownloaderError::BinaryNotFound)?;
+    let download_url = latest_quickjs_download_url().ok_or(DownloaderError::BinaryNotFound)?;
     download_binary_atomically(&download_url, &target_path).await?;
     Ok(JsRuntime {
         kind: "quickjs",

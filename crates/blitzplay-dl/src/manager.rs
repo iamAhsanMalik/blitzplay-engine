@@ -89,7 +89,12 @@ impl DownloadManager {
         self.ffmpeg_path.is_some()
     }
 
-    fn apply_runtime_and_fallback_args(&self, cmd: &mut Command, url: &str, opts: InvocationOptions) {
+    fn apply_runtime_and_fallback_args(
+        &self,
+        cmd: &mut Command,
+        url: &str,
+        opts: InvocationOptions,
+    ) {
         if opts.include_js_runtimes {
             for arg in ytdlp_js_runtime_args(Some(&self.ytdlp_path)) {
                 cmd.arg(arg);
